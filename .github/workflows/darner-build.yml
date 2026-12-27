@@ -1,0 +1,223 @@
+name: Build experimental VC Network for Darner
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact VC Network 1.6.0 source
+        uses: actions/checkout@v4
+        with:
+          ref: 6631394f73d7507076eb15e23df47eba12e2f2a3
+      - name: Apply the Darner input patch
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git checkout-index --all --force
+          cat > DarnerInput.patch <<'PATCH_EOF'
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -160,6 +160,13 @@
+                           larp_hle::input::set_test_call_clock(crate::shopphonepage::test_call_age);
+                       }
+                   }
+          +        Err(e) if e == "the title imports no GameInputCreate"
+          +            && file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +                .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) =>
+          +        {
+          +            crate::world::enable_darner_pad();
+          +            tracing::info!("phonemod: Darner native phone input fallback enabled");
+          +        }
+                   Err(e) => tracing::warn!("phonemod: input: {e}; the shop page cannot be opened from the pad"),
+               }
+               if let Ok(d) = std::env::var("PHONEMOD_PANEL_DUMP") {
+          --- a/crates/phonemod-hle/src/input.rs
+          +++ b/crates/phonemod-hle/src/input.rs
+          @@ -225,6 +225,26 @@
+               share
+           }
+           
+          +/// On the existing script tick, while our VISE-owned phone page is active.
+          +/// Read-only with respect to the game's pad: VISE owns the phone overlay.
+          +/// Unlike the GameInput hook, this cannot rewrite or synthesize title input.
+          +#[cfg(windows)]
+          +pub fn native_phone_active() -> bool {
+          +    crate::settings::shop::phone_page_open() && menu::phone_owns_keys()
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn native_phone_sample(held: u32, stamp: u64) {
+          +    if !native_phone_active() {
+          +        return;
+          +    }
+          +    READS.fetch_add(1, Ordering::Relaxed);
+          +    let share = menu::input(held, held != 0, stamp, [0.0, 0.0]);
+          +    if share != Share::All {
+          +        CHANGED.fetch_add(1, Ordering::Relaxed);
+          +    }
+          +}
+          +
+           /// Pad reads seen and how many the menu changed.
+           pub fn counts() -> (u64, u64) {
+               (READS.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
+          --- a/apps/phonemod/src/world.rs
+          +++ b/apps/phonemod/src/world.rs
+          @@ -15,9 +15,125 @@
+           static STEADY: AtomicU32 = AtomicU32::new(0);
+           static CLOCK: AtomicU64 = AtomicU64::new(0);
+           
+          +// Darner does not import GameInputCreate. Read the same game menu
+          +// actions used by the user's VISE UI kit, through the already-resolved
+          +// IS_CONTROL_PRESSED native on the existing script tick. No new detours.
+          +#[cfg(windows)]
+          +mod darner_pad {
+          +    use super::Addr;
+          +    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+          +    use std::time::{Duration, Instant};
+          +    use larp_hle::{input, settings::menu};
+          +
+          +    static ENABLED: AtomicBool = AtomicBool::new(false);
+          +    const PRESSED: Addr = Addr(0x4bcf600); // existing modsig resolver key
+          +    const ACTIONS: [(u32, [u32; 3]); 9] = [
+          +        (menu::UP,        [0x911CB09E, 0x0DC15ADD, 0x6319DB71]),
+          +        (menu::DOWN,      [0x4403F97F, 0xB1DA5574, 0x05CA7C52]),
+          +        (menu::LEFT,      [0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4]),
+          +        (menu::RIGHT,     [0x65F9EC5B, 0x82A9B758, 0xDEB34313]),
+          +        (menu::CONFIRM,   [0x43DBF61F, 0x37933367, 0xC7B5340A]),
+          +        (menu::BACK,      [0x308588E6, 0x22A3B800, 0x156F7119]),
+          +        (menu::SHOP_KEY,  [0xD596CFB0, 0x771D6E13, 0x7C0162C0]),
+          +        (menu::PREV_PAGE, [0xCBD5B26E, 0xE624C062, 0xE885EF16]),
+          +        (menu::NEXT_PAGE, [0x110AD1D2, 0x91E9231C, 0x17BEC168]),
+          +    ];
+          +
+          +    struct State {
+          +        armed: bool,
+          +        previous: u32,
+          +        last: Option<Instant>,
+          +        since: Option<Instant>,
+          +        warned: bool,
+          +    }
+          +
+          +    static STATE: Mutex<State> = Mutex::new(State {
+          +        armed: false, previous: 0, last: None, since: None, warned: false,
+          +    });
+          +
+          +    pub fn enable() {
+          +        ENABLED.store(true, Ordering::Release);
+          +    }
+          +
+          +    // Do not accept the Cross press used to launch the application
+          +    // (or any other held button) until every mapped button is released.
+          +    fn ready(armed: &mut bool, held: u32) -> bool {
+          +        if !*armed && held == 0 {
+          +            *armed = true;
+          +        }
+          +        *armed
+          +    }
+          +
+          +    pub fn tick(image: usize) {
+          +        if !ENABLED.load(Ordering::Acquire) {
+          +            return;
+          +        }
+          +        let Ok(mut state) = STATE.try_lock() else { return };
+          +        if !input::native_phone_active() {
+          +            state.armed = false;
+          +            state.previous = 0;
+          +            state.last = None;
+          +            return;
+          +        }
+          +        let now = Instant::now();
+          +        if state.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(15)) {
+          +            return;
+          +        }
+          +        state.last = Some(now);
+          +
+          +        // Refuse to call an unverified or missing handler.
+          +        let at = if crate::modaddr::resolving() { image + PRESSED } else { 0 };
+          +        if at == 0 {
+          +            if !state.warned {
+          +                tracing::warn!("DarnerPad: resolved IS_CONTROL_PRESSED unavailable");
+          +                state.warned = true;
+          +            }
+          +            return;
+          +        }
+          +
+          +        let mut held = 0;
+          +        for (action, hashes) in ACTIONS {
+          +            // SAFETY: this is the existing shop script tick; modsig has
+          +            // resolved the native handler. Parameters are (pad 0, action hash).
+          +            if hashes.into_iter().any(|hash| unsafe {
+          +                crate::shop::call(at, &[0, u64::from(hash)])[0] as u32 != 0
+          +            }) {
+          +                held |= action;
+          +            }
+          +        }
+          +        if !ready(&mut state.armed, held) {
+          +            return;
+          +        }
+          +        let stamp = state.since.get_or_insert(now).elapsed().as_micros() as u64;
+          +        if held != state.previous {
+          +            tracing::info!("DarnerPad: held {held:#x}");
+          +            state.previous = held;
+          +        }
+          +        input::native_phone_sample(held, stamp);
+          +    }
+          +
+          +    #[test]
+          +    fn opening_press_must_be_released() {
+          +        let mut armed = false;
+          +        assert!(!ready(&mut armed, menu::CONFIRM));
+          +        assert!(!ready(&mut armed, menu::DOWN));
+          +        assert!(ready(&mut armed, 0));
+          +        assert!(ready(&mut armed, menu::CONFIRM));
+          +        armed = false;
+          +        assert!(!ready(&mut armed, menu::BACK));
+          +    }
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn enable_darner_pad() {
+          +    darner_pad::enable();
+          +}
+          +
+           /// On the shop's hook (a script thread, inside a native call).
+           pub fn tick(image: usize, original: usize) {
+               if larp_gpu::frametimes::world_began_at().is_some() {
+          +        #[cfg(windows)]
+          +        darner_pad::tick(image);
+                   return;
+               }
+               static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+          PATCH_EOF
+          git apply --check DarnerInput.patch
+          git apply DarnerInput.patch
+      - name: Install Windows GNU toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - name: Install Rust version required by VC Network
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rust-src --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build replacement DLL
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 build --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod
+          mkdir -p darner-output
+          cp target/x86_64-pc-windows-gnu/release/phonemod.dll darner-output/phonemod-v7.dll
+      - name: Upload replacement DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCNetwork-Darner-experimental
+          path: darner-output/phonemod-v7.dll
+          if-no-files-found: error
