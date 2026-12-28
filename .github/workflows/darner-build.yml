@@ -15,183 +15,139 @@ jobs:
       - name: Apply the Darner input patch
         shell: bash
         run: |
-          git config core.autocrlf false
-          git checkout-index --all --force
-          cat > DarnerInput.patch <<'PATCH_EOF'
-          --- a/apps/phonemod/src/front.rs
-          +++ b/apps/phonemod/src/front.rs
-          @@ -160,6 +160,13 @@
-                           larp_hle::input::set_test_call_clock(crate::shopphonepage::test_call_age);
-                       }
-                   }
-          +        Err(e) if e == "the title imports no GameInputCreate"
-          +            && file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
-          +                .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) =>
-          +        {
-          +            crate::world::enable_darner_pad();
-          +            tracing::info!("phonemod: Darner native phone input fallback enabled");
-          +        }
-                   Err(e) => tracing::warn!("phonemod: input: {e}; the shop page cannot be opened from the pad"),
-               }
-               if let Ok(d) = std::env::var("PHONEMOD_PANEL_DUMP") {
-          --- a/crates/phonemod-hle/src/input.rs
-          +++ b/crates/phonemod-hle/src/input.rs
-          @@ -225,6 +225,26 @@
-               share
-           }
-           
-          +/// On the existing script tick, while our VISE-owned phone page is active.
-          +/// Read-only with respect to the game's pad: VISE owns the phone overlay.
-          +/// Unlike the GameInput hook, this cannot rewrite or synthesize title input.
-          +#[cfg(windows)]
-          +pub fn native_phone_active() -> bool {
-          +    crate::settings::shop::phone_page_open() && menu::phone_owns_keys()
-          +}
-          +
-          +#[cfg(windows)]
-          +pub fn native_phone_sample(held: u32, stamp: u64) {
-          +    if !native_phone_active() {
-          +        return;
-          +    }
-          +    READS.fetch_add(1, Ordering::Relaxed);
-          +    let share = menu::input(held, held != 0, stamp, [0.0, 0.0]);
-          +    if share != Share::All {
-          +        CHANGED.fetch_add(1, Ordering::Relaxed);
-          +    }
-          +}
-          +
-           /// Pad reads seen and how many the menu changed.
-           pub fn counts() -> (u64, u64) {
-               (READS.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
-          --- a/apps/phonemod/src/world.rs
-          +++ b/apps/phonemod/src/world.rs
-          @@ -15,9 +15,125 @@
-           static STEADY: AtomicU32 = AtomicU32::new(0);
-           static CLOCK: AtomicU64 = AtomicU64::new(0);
-           
-          +// Darner does not import GameInputCreate. Read the same game menu
-          +// actions used by the user's VISE UI kit, through the already-resolved
-          +// IS_CONTROL_PRESSED native on the existing script tick. No new detours.
-          +#[cfg(windows)]
-          +mod darner_pad {
-          +    use super::Addr;
-          +    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
-          +    use std::time::{Duration, Instant};
-          +    use larp_hle::{input, settings::menu};
-          +
-          +    static ENABLED: AtomicBool = AtomicBool::new(false);
-          +    const PRESSED: Addr = Addr(0x4bcf600); // existing modsig resolver key
-          +    const ACTIONS: [(u32, [u32; 3]); 9] = [
-          +        (menu::UP,        [0x911CB09E, 0x0DC15ADD, 0x6319DB71]),
-          +        (menu::DOWN,      [0x4403F97F, 0xB1DA5574, 0x05CA7C52]),
-          +        (menu::LEFT,      [0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4]),
-          +        (menu::RIGHT,     [0x65F9EC5B, 0x82A9B758, 0xDEB34313]),
-          +        (menu::CONFIRM,   [0x43DBF61F, 0x37933367, 0xC7B5340A]),
-          +        (menu::BACK,      [0x308588E6, 0x22A3B800, 0x156F7119]),
-          +        (menu::SHOP_KEY,  [0xD596CFB0, 0x771D6E13, 0x7C0162C0]),
-          +        (menu::PREV_PAGE, [0xCBD5B26E, 0xE624C062, 0xE885EF16]),
-          +        (menu::NEXT_PAGE, [0x110AD1D2, 0x91E9231C, 0x17BEC168]),
-          +    ];
-          +
-          +    struct State {
-          +        armed: bool,
-          +        previous: u32,
-          +        last: Option<Instant>,
-          +        since: Option<Instant>,
-          +        warned: bool,
-          +    }
-          +
-          +    static STATE: Mutex<State> = Mutex::new(State {
-          +        armed: false, previous: 0, last: None, since: None, warned: false,
-          +    });
-          +
-          +    pub fn enable() {
-          +        ENABLED.store(true, Ordering::Release);
-          +    }
-          +
-          +    // Do not accept the Cross press used to launch the application
-          +    // (or any other held button) until every mapped button is released.
-          +    fn ready(armed: &mut bool, held: u32) -> bool {
-          +        if !*armed && held == 0 {
-          +            *armed = true;
-          +        }
-          +        *armed
-          +    }
-          +
-          +    pub fn tick(image: usize) {
-          +        if !ENABLED.load(Ordering::Acquire) {
-          +            return;
-          +        }
-          +        let Ok(mut state) = STATE.try_lock() else { return };
-          +        if !input::native_phone_active() {
-          +            state.armed = false;
-          +            state.previous = 0;
-          +            state.last = None;
-          +            return;
-          +        }
-          +        let now = Instant::now();
-          +        if state.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(15)) {
-          +            return;
-          +        }
-          +        state.last = Some(now);
-          +
-          +        // Refuse to call an unverified or missing handler.
-          +        let at = if crate::modaddr::resolving() { image + PRESSED } else { 0 };
-          +        if at == 0 {
-          +            if !state.warned {
-          +                tracing::warn!("DarnerPad: resolved IS_CONTROL_PRESSED unavailable");
-          +                state.warned = true;
-          +            }
-          +            return;
-          +        }
-          +
-          +        let mut held = 0;
-          +        for (action, hashes) in ACTIONS {
-          +            // SAFETY: this is the existing shop script tick; modsig has
-          +            // resolved the native handler. Parameters are (pad 0, action hash).
-          +            if hashes.into_iter().any(|hash| unsafe {
-          +                crate::shop::call(at, &[0, u64::from(hash)])[0] as u32 != 0
-          +            }) {
-          +                held |= action;
-          +            }
-          +        }
-          +        if !ready(&mut state.armed, held) {
-          +            return;
-          +        }
-          +        let stamp = state.since.get_or_insert(now).elapsed().as_micros() as u64;
-          +        if held != state.previous {
-          +            tracing::info!("DarnerPad: held {held:#x}");
-          +            state.previous = held;
-          +        }
-          +        input::native_phone_sample(held, stamp);
-          +    }
-          +
-          +    #[test]
-          +    fn opening_press_must_be_released() {
-          +        let mut armed = false;
-          +        assert!(!ready(&mut armed, menu::CONFIRM));
-          +        assert!(!ready(&mut armed, menu::DOWN));
-          +        assert!(ready(&mut armed, 0));
-          +        assert!(ready(&mut armed, menu::CONFIRM));
-          +        armed = false;
-          +        assert!(!ready(&mut armed, menu::BACK));
-          +    }
-          +}
-          +
-          +#[cfg(windows)]
-          +pub fn enable_darner_pad() {
-          +    darner_pad::enable();
-          +}
-          +
-           /// On the shop's hook (a script thread, inside a native call).
-           pub fn tick(image: usize, original: usize) {
-               if larp_gpu::frametimes::world_began_at().is_some() {
-          +        #[cfg(windows)]
-          +        darner_pad::tick(image);
-                   return;
-               }
-               static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-          PATCH_EOF
+          python - <<'PYCODE'
+          import base64, hashlib
+          from pathlib import Path
+          
+          # Normalize Windows checkout line endings and verify the exact source.
+          expected = {'apps/phonemod/src/front.rs': '671f7f44418391a01131e9f2fd46fe9f14f695d561631dca5b173a469bc9e21a', 'crates/phonemod-hle/src/input.rs': '3b3cdc98fb806ae71f6fc686832d2a609b3626f632f5b71a81f7b03dfc0bfb08', 'apps/phonemod/src/world.rs': '22827acbfc6aa50c3d0980828ddfc0736983aa1872b083440761cac603117dac'}
+          for name, digest in expected.items():
+              p = Path(name)
+              data = p.read_bytes().replace(b"\r\n", b"\n")
+              actual = hashlib.sha256(data).hexdigest()
+              print(name, actual, flush=True)
+              if actual != digest:
+                  raise SystemExit("Source mismatch: " + name)
+              p.write_bytes(data)
+          
+          # Base64 preserves the original diff, including significant whitespace.
+          encoded = """
+          LS0tIGEvYXBwcy9waG9uZW1vZC9zcmMvZnJvbnQucnMKKysrIGIvYXBwcy9waG9uZW1vZC9zcmMv
+          ZnJvbnQucnMKQEAgLTE2MCw2ICsxNjAsMTMgQEAKICAgICAgICAgICAgICAgICBsYXJwX2hsZTo6
+          aW5wdXQ6OnNldF90ZXN0X2NhbGxfY2xvY2soY3JhdGU6OnNob3BwaG9uZXBhZ2U6OnRlc3RfY2Fs
+          bF9hZ2UpOwogICAgICAgICAgICAgfQogICAgICAgICB9CisgICAgICAgIEVycihlKSBpZiBlID09
+          ICJ0aGUgdGl0bGUgaW1wb3J0cyBubyBHYW1lSW5wdXRDcmVhdGUiCisgICAgICAgICAgICAmJiBm
+          aWxlLmFzX2RlcmVmKCkuYW5kX3RoZW4oUGF0aDo6ZmlsZV9uYW1lKS5hbmRfdGhlbih8bnwgbi50
+          b19zdHIoKSkKKyAgICAgICAgICAgICAgICAuaXNfc29tZV9hbmQofG58IG4uZXFfaWdub3JlX2Fz
+          Y2lpX2Nhc2UoImRhcm5lci5leGUiKSkgPT4KKyAgICAgICAgeworICAgICAgICAgICAgY3JhdGU6
+          OndvcmxkOjplbmFibGVfZGFybmVyX3BhZCgpOworICAgICAgICAgICAgdHJhY2luZzo6aW5mbyEo
+          InBob25lbW9kOiBEYXJuZXIgbmF0aXZlIHBob25lIGlucHV0IGZhbGxiYWNrIGVuYWJsZWQiKTsK
+          KyAgICAgICAgfQogICAgICAgICBFcnIoZSkgPT4gdHJhY2luZzo6d2FybiEoInBob25lbW9kOiBp
+          bnB1dDoge2V9OyB0aGUgc2hvcCBwYWdlIGNhbm5vdCBiZSBvcGVuZWQgZnJvbSB0aGUgcGFkIiks
+          CiAgICAgfQogICAgIGlmIGxldCBPayhkKSA9IHN0ZDo6ZW52Ojp2YXIoIlBIT05FTU9EX1BBTkVM
+          X0RVTVAiKSB7Ci0tLSBhL2NyYXRlcy9waG9uZW1vZC1obGUvc3JjL2lucHV0LnJzCisrKyBiL2Ny
+          YXRlcy9waG9uZW1vZC1obGUvc3JjL2lucHV0LnJzCkBAIC0yMjUsNiArMjI1LDI2IEBACiAgICAg
+          c2hhcmUKIH0KIAorLy8vIE9uIHRoZSBleGlzdGluZyBzY3JpcHQgdGljaywgd2hpbGUgb3VyIFZJ
+          U0Utb3duZWQgcGhvbmUgcGFnZSBpcyBhY3RpdmUuCisvLy8gUmVhZC1vbmx5IHdpdGggcmVzcGVj
+          dCB0byB0aGUgZ2FtZSdzIHBhZDogVklTRSBvd25zIHRoZSBwaG9uZSBvdmVybGF5LgorLy8vIFVu
+          bGlrZSB0aGUgR2FtZUlucHV0IGhvb2ssIHRoaXMgY2Fubm90IHJld3JpdGUgb3Igc3ludGhlc2l6
+          ZSB0aXRsZSBpbnB1dC4KKyNbY2ZnKHdpbmRvd3MpXQorcHViIGZuIG5hdGl2ZV9waG9uZV9hY3Rp
+          dmUoKSAtPiBib29sIHsKKyAgICBjcmF0ZTo6c2V0dGluZ3M6OnNob3A6OnBob25lX3BhZ2Vfb3Bl
+          bigpICYmIG1lbnU6OnBob25lX293bnNfa2V5cygpCit9CisKKyNbY2ZnKHdpbmRvd3MpXQorcHVi
+          IGZuIG5hdGl2ZV9waG9uZV9zYW1wbGUoaGVsZDogdTMyLCBzdGFtcDogdTY0KSB7CisgICAgaWYg
+          IW5hdGl2ZV9waG9uZV9hY3RpdmUoKSB7CisgICAgICAgIHJldHVybjsKKyAgICB9CisgICAgUkVB
+          RFMuZmV0Y2hfYWRkKDEsIE9yZGVyaW5nOjpSZWxheGVkKTsKKyAgICBsZXQgc2hhcmUgPSBtZW51
+          OjppbnB1dChoZWxkLCBoZWxkICE9IDAsIHN0YW1wLCBbMC4wLCAwLjBdKTsKKyAgICBpZiBzaGFy
+          ZSAhPSBTaGFyZTo6QWxsIHsKKyAgICAgICAgQ0hBTkdFRC5mZXRjaF9hZGQoMSwgT3JkZXJpbmc6
+          OlJlbGF4ZWQpOworICAgIH0KK30KKwogLy8vIFBhZCByZWFkcyBzZWVuIGFuZCBob3cgbWFueSB0
+          aGUgbWVudSBjaGFuZ2VkLgogcHViIGZuIGNvdW50cygpIC0+ICh1NjQsIHU2NCkgewogICAgIChS
+          RUFEUy5sb2FkKE9yZGVyaW5nOjpSZWxheGVkKSwgQ0hBTkdFRC5sb2FkKE9yZGVyaW5nOjpSZWxh
+          eGVkKSkKLS0tIGEvYXBwcy9waG9uZW1vZC9zcmMvd29ybGQucnMKKysrIGIvYXBwcy9waG9uZW1v
+          ZC9zcmMvd29ybGQucnMKQEAgLTE1LDkgKzE1LDEyNSBAQAogc3RhdGljIFNURUFEWTogQXRvbWlj
+          VTMyID0gQXRvbWljVTMyOjpuZXcoMCk7CiBzdGF0aWMgQ0xPQ0s6IEF0b21pY1U2NCA9IEF0b21p
+          Y1U2NDo6bmV3KDApOwogCisvLyBEYXJuZXIgZG9lcyBub3QgaW1wb3J0IEdhbWVJbnB1dENyZWF0
+          ZS4gUmVhZCB0aGUgc2FtZSBnYW1lIG1lbnUKKy8vIGFjdGlvbnMgdXNlZCBieSB0aGUgdXNlcidz
+          IFZJU0UgVUkga2l0LCB0aHJvdWdoIHRoZSBhbHJlYWR5LXJlc29sdmVkCisvLyBJU19DT05UUk9M
+          X1BSRVNTRUQgbmF0aXZlIG9uIHRoZSBleGlzdGluZyBzY3JpcHQgdGljay4gTm8gbmV3IGRldG91
+          cnMuCisjW2NmZyh3aW5kb3dzKV0KK21vZCBkYXJuZXJfcGFkIHsKKyAgICB1c2Ugc3VwZXI6OkFk
+          ZHI7CisgICAgdXNlIHN0ZDo6c3luYzo6e011dGV4LCBhdG9taWM6OntBdG9taWNCb29sLCBPcmRl
+          cmluZ319OworICAgIHVzZSBzdGQ6OnRpbWU6OntEdXJhdGlvbiwgSW5zdGFudH07CisgICAgdXNl
+          IGxhcnBfaGxlOjp7aW5wdXQsIHNldHRpbmdzOjptZW51fTsKKworICAgIHN0YXRpYyBFTkFCTEVE
+          OiBBdG9taWNCb29sID0gQXRvbWljQm9vbDo6bmV3KGZhbHNlKTsKKyAgICBjb25zdCBQUkVTU0VE
+          OiBBZGRyID0gQWRkcigweDRiY2Y2MDApOyAvLyBleGlzdGluZyBtb2RzaWcgcmVzb2x2ZXIga2V5
+          CisgICAgY29uc3QgQUNUSU9OUzogWyh1MzIsIFt1MzI7IDNdKTsgOV0gPSBbCisgICAgICAgICht
+          ZW51OjpVUCwgICAgICAgIFsweDkxMUNCMDlFLCAweDBEQzE1QURELCAweDYzMTlEQjcxXSksCisg
+          ICAgICAgIChtZW51OjpET1dOLCAgICAgIFsweDQ0MDNGOTdGLCAweEIxREE1NTc0LCAweDA1Q0E3
+          QzUyXSksCisgICAgICAgIChtZW51OjpMRUZULCAgICAgIFsweEFEN0ZDQzVCLCAweDFBRjgxRDlF
+          LCAweEE2NUVCQUI0XSksCisgICAgICAgIChtZW51OjpSSUdIVCwgICAgIFsweDY1RjlFQzVCLCAw
+          eDgyQTlCNzU4LCAweERFQjM0MzEzXSksCisgICAgICAgIChtZW51OjpDT05GSVJNLCAgIFsweDQz
+          REJGNjFGLCAweDM3OTMzMzY3LCAweEM3QjUzNDBBXSksCisgICAgICAgIChtZW51OjpCQUNLLCAg
+          ICAgIFsweDMwODU4OEU2LCAweDIyQTNCODAwLCAweDE1NkY3MTE5XSksCisgICAgICAgIChtZW51
+          OjpTSE9QX0tFWSwgIFsweEQ1OTZDRkIwLCAweDc3MUQ2RTEzLCAweDdDMDE2MkMwXSksCisgICAg
+          ICAgIChtZW51OjpQUkVWX1BBR0UsIFsweENCRDVCMjZFLCAweEU2MjRDMDYyLCAweEU4ODVFRjE2
+          XSksCisgICAgICAgIChtZW51OjpORVhUX1BBR0UsIFsweDExMEFEMUQyLCAweDkxRTkyMzFDLCAw
+          eDE3QkVDMTY4XSksCisgICAgXTsKKworICAgIHN0cnVjdCBTdGF0ZSB7CisgICAgICAgIGFybWVk
+          OiBib29sLAorICAgICAgICBwcmV2aW91czogdTMyLAorICAgICAgICBsYXN0OiBPcHRpb248SW5z
+          dGFudD4sCisgICAgICAgIHNpbmNlOiBPcHRpb248SW5zdGFudD4sCisgICAgICAgIHdhcm5lZDog
+          Ym9vbCwKKyAgICB9CisKKyAgICBzdGF0aWMgU1RBVEU6IE11dGV4PFN0YXRlPiA9IE11dGV4Ojpu
+          ZXcoU3RhdGUgeworICAgICAgICBhcm1lZDogZmFsc2UsIHByZXZpb3VzOiAwLCBsYXN0OiBOb25l
+          LCBzaW5jZTogTm9uZSwgd2FybmVkOiBmYWxzZSwKKyAgICB9KTsKKworICAgIHB1YiBmbiBlbmFi
+          bGUoKSB7CisgICAgICAgIEVOQUJMRUQuc3RvcmUodHJ1ZSwgT3JkZXJpbmc6OlJlbGVhc2UpOwor
+          ICAgIH0KKworICAgIC8vIERvIG5vdCBhY2NlcHQgdGhlIENyb3NzIHByZXNzIHVzZWQgdG8gbGF1
+          bmNoIHRoZSBhcHBsaWNhdGlvbgorICAgIC8vIChvciBhbnkgb3RoZXIgaGVsZCBidXR0b24pIHVu
+          dGlsIGV2ZXJ5IG1hcHBlZCBidXR0b24gaXMgcmVsZWFzZWQuCisgICAgZm4gcmVhZHkoYXJtZWQ6
+          ICZtdXQgYm9vbCwgaGVsZDogdTMyKSAtPiBib29sIHsKKyAgICAgICAgaWYgISphcm1lZCAmJiBo
+          ZWxkID09IDAgeworICAgICAgICAgICAgKmFybWVkID0gdHJ1ZTsKKyAgICAgICAgfQorICAgICAg
+          ICAqYXJtZWQKKyAgICB9CisKKyAgICBwdWIgZm4gdGljayhpbWFnZTogdXNpemUpIHsKKyAgICAg
+          ICAgaWYgIUVOQUJMRUQubG9hZChPcmRlcmluZzo6QWNxdWlyZSkgeworICAgICAgICAgICAgcmV0
+          dXJuOworICAgICAgICB9CisgICAgICAgIGxldCBPayhtdXQgc3RhdGUpID0gU1RBVEUudHJ5X2xv
+          Y2soKSBlbHNlIHsgcmV0dXJuIH07CisgICAgICAgIGlmICFpbnB1dDo6bmF0aXZlX3Bob25lX2Fj
+          dGl2ZSgpIHsKKyAgICAgICAgICAgIHN0YXRlLmFybWVkID0gZmFsc2U7CisgICAgICAgICAgICBz
+          dGF0ZS5wcmV2aW91cyA9IDA7CisgICAgICAgICAgICBzdGF0ZS5sYXN0ID0gTm9uZTsKKyAgICAg
+          ICAgICAgIHJldHVybjsKKyAgICAgICAgfQorICAgICAgICBsZXQgbm93ID0gSW5zdGFudDo6bm93
+          KCk7CisgICAgICAgIGlmIHN0YXRlLmxhc3QuaXNfc29tZV9hbmQofGxhc3R8IG5vdy5kdXJhdGlv
+          bl9zaW5jZShsYXN0KSA8IER1cmF0aW9uOjpmcm9tX21pbGxpcygxNSkpIHsKKyAgICAgICAgICAg
+          IHJldHVybjsKKyAgICAgICAgfQorICAgICAgICBzdGF0ZS5sYXN0ID0gU29tZShub3cpOworCisg
+          ICAgICAgIC8vIFJlZnVzZSB0byBjYWxsIGFuIHVudmVyaWZpZWQgb3IgbWlzc2luZyBoYW5kbGVy
+          LgorICAgICAgICBsZXQgYXQgPSBpZiBjcmF0ZTo6bW9kYWRkcjo6cmVzb2x2aW5nKCkgeyBpbWFn
+          ZSArIFBSRVNTRUQgfSBlbHNlIHsgMCB9OworICAgICAgICBpZiBhdCA9PSAwIHsKKyAgICAgICAg
+          ICAgIGlmICFzdGF0ZS53YXJuZWQgeworICAgICAgICAgICAgICAgIHRyYWNpbmc6Ondhcm4hKCJE
+          YXJuZXJQYWQ6IHJlc29sdmVkIElTX0NPTlRST0xfUFJFU1NFRCB1bmF2YWlsYWJsZSIpOworICAg
+          ICAgICAgICAgICAgIHN0YXRlLndhcm5lZCA9IHRydWU7CisgICAgICAgICAgICB9CisgICAgICAg
+          ICAgICByZXR1cm47CisgICAgICAgIH0KKworICAgICAgICBsZXQgbXV0IGhlbGQgPSAwOworICAg
+          ICAgICBmb3IgKGFjdGlvbiwgaGFzaGVzKSBpbiBBQ1RJT05TIHsKKyAgICAgICAgICAgIC8vIFNB
+          RkVUWTogdGhpcyBpcyB0aGUgZXhpc3Rpbmcgc2hvcCBzY3JpcHQgdGljazsgbW9kc2lnIGhhcwor
+          ICAgICAgICAgICAgLy8gcmVzb2x2ZWQgdGhlIG5hdGl2ZSBoYW5kbGVyLiBQYXJhbWV0ZXJzIGFy
+          ZSAocGFkIDAsIGFjdGlvbiBoYXNoKS4KKyAgICAgICAgICAgIGlmIGhhc2hlcy5pbnRvX2l0ZXIo
+          KS5hbnkofGhhc2h8IHVuc2FmZSB7CisgICAgICAgICAgICAgICAgY3JhdGU6OnNob3A6OmNhbGwo
+          YXQsICZbMCwgdTY0Ojpmcm9tKGhhc2gpXSlbMF0gYXMgdTMyICE9IDAKKyAgICAgICAgICAgIH0p
+          IHsKKyAgICAgICAgICAgICAgICBoZWxkIHw9IGFjdGlvbjsKKyAgICAgICAgICAgIH0KKyAgICAg
+          ICAgfQorICAgICAgICBpZiAhcmVhZHkoJm11dCBzdGF0ZS5hcm1lZCwgaGVsZCkgeworICAgICAg
+          ICAgICAgcmV0dXJuOworICAgICAgICB9CisgICAgICAgIGxldCBzdGFtcCA9IHN0YXRlLnNpbmNl
+          LmdldF9vcl9pbnNlcnQobm93KS5lbGFwc2VkKCkuYXNfbWljcm9zKCkgYXMgdTY0OworICAgICAg
+          ICBpZiBoZWxkICE9IHN0YXRlLnByZXZpb3VzIHsKKyAgICAgICAgICAgIHRyYWNpbmc6OmluZm8h
+          KCJEYXJuZXJQYWQ6IGhlbGQge2hlbGQ6I3h9Iik7CisgICAgICAgICAgICBzdGF0ZS5wcmV2aW91
+          cyA9IGhlbGQ7CisgICAgICAgIH0KKyAgICAgICAgaW5wdXQ6Om5hdGl2ZV9waG9uZV9zYW1wbGUo
+          aGVsZCwgc3RhbXApOworICAgIH0KKworICAgICNbdGVzdF0KKyAgICBmbiBvcGVuaW5nX3ByZXNz
+          X211c3RfYmVfcmVsZWFzZWQoKSB7CisgICAgICAgIGxldCBtdXQgYXJtZWQgPSBmYWxzZTsKKyAg
+          ICAgICAgYXNzZXJ0ISghcmVhZHkoJm11dCBhcm1lZCwgbWVudTo6Q09ORklSTSkpOworICAgICAg
+          ICBhc3NlcnQhKCFyZWFkeSgmbXV0IGFybWVkLCBtZW51OjpET1dOKSk7CisgICAgICAgIGFzc2Vy
+          dCEocmVhZHkoJm11dCBhcm1lZCwgMCkpOworICAgICAgICBhc3NlcnQhKHJlYWR5KCZtdXQgYXJt
+          ZWQsIG1lbnU6OkNPTkZJUk0pKTsKKyAgICAgICAgYXJtZWQgPSBmYWxzZTsKKyAgICAgICAgYXNz
+          ZXJ0ISghcmVhZHkoJm11dCBhcm1lZCwgbWVudTo6QkFDSykpOworICAgIH0KK30KKworI1tjZmco
+          d2luZG93cyldCitwdWIgZm4gZW5hYmxlX2Rhcm5lcl9wYWQoKSB7CisgICAgZGFybmVyX3BhZDo6
+          ZW5hYmxlKCk7Cit9CisKIC8vLyBPbiB0aGUgc2hvcCdzIGhvb2sgKGEgc2NyaXB0IHRocmVhZCwg
+          aW5zaWRlIGEgbmF0aXZlIGNhbGwpLgogcHViIGZuIHRpY2soaW1hZ2U6IHVzaXplLCBvcmlnaW5h
+          bDogdXNpemUpIHsKICAgICBpZiBsYXJwX2dwdTo6ZnJhbWV0aW1lczo6d29ybGRfYmVnYW5fYXQo
+          KS5pc19zb21lKCkgeworICAgICAgICAjW2NmZyh3aW5kb3dzKV0KKyAgICAgICAgZGFybmVyX3Bh
+          ZDo6dGljayhpbWFnZSk7CiAgICAgICAgIHJldHVybjsKICAgICB9CiAgICAgc3RhdGljIFNUQVJU
+          RUQ6IHN0ZDo6c3luYzo6T25jZUxvY2s8SW5zdGFudD4gPSBzdGQ6OnN5bmM6Ok9uY2VMb2NrOjpu
+          ZXcoKTsK
+          """
+          patch = base64.b64decode(encoded)
+          assert hashlib.sha256(patch).hexdigest() == "e664f4153250ded6bee706aa656bfecf4a2d638bc1d3c3faddff1555d8b72a11"
+          Path("DarnerInput.patch").write_bytes(patch)
+          PYCODE
           git apply --check DarnerInput.patch
           git apply DarnerInput.patch
       - name: Install Windows GNU toolchain
