@@ -1,0 +1,587 @@
+name: Build VC Network Darner save fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact VC Network 1.6.0 source
+        uses: actions/checkout@v4
+        with:
+          ref: 6631394f73d7507076eb15e23df47eba12e2f2a3
+      - name: Apply the controller and save observer patches
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git checkout-index --all --force
+          cat > DarnerInputIsolation.patch <<'PATCH_EOF'
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -160,6 +160,13 @@
+                           larp_hle::input::set_test_call_clock(crate::shopphonepage::test_call_age);
+                       }
+                   }
+          +        Err(e) if e == "the title imports no GameInputCreate"
+          +            && file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +                .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) =>
+          +        {
+          +            crate::world::enable_darner_pad();
+          +            tracing::info!("phonemod: Darner native phone input fallback enabled");
+          +        }
+                   Err(e) => tracing::warn!("phonemod: input: {e}; the shop page cannot be opened from the pad"),
+               }
+               if let Ok(d) = std::env::var("PHONEMOD_PANEL_DUMP") {
+          --- a/crates/phonemod-hle/src/input.rs
+          +++ b/crates/phonemod-hle/src/input.rs
+          @@ -225,6 +225,26 @@
+               share
+           }
+           
+          +/// On the existing script tick, while our VISE-owned phone page is active.
+          +/// Read-only with respect to the game's pad: VISE owns the phone overlay.
+          +/// Unlike the GameInput hook, this cannot rewrite or synthesize title input.
+          +#[cfg(windows)]
+          +pub fn native_phone_active() -> bool {
+          +    crate::settings::shop::phone_page_open() && menu::phone_owns_keys()
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn native_phone_sample(held: u32, stamp: u64) {
+          +    if !native_phone_active() {
+          +        return;
+          +    }
+          +    READS.fetch_add(1, Ordering::Relaxed);
+          +    let share = menu::input(held, held != 0, stamp, [0.0, 0.0]);
+          +    if share != Share::All {
+          +        CHANGED.fetch_add(1, Ordering::Relaxed);
+          +    }
+          +}
+          +
+           /// Pad reads seen and how many the menu changed.
+           pub fn counts() -> (u64, u64) {
+               (READS.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
+          --- a/apps/phonemod/src/world.rs
+          +++ b/apps/phonemod/src/world.rs
+          @@ -15,9 +15,129 @@
+           static STEADY: AtomicU32 = AtomicU32::new(0);
+           static CLOCK: AtomicU64 = AtomicU64::new(0);
+           
+          +// Darner does not import GameInputCreate. Read the same game menu
+          +// actions used by the user's VISE UI kit, through the already-resolved
+          +// IS_CONTROL_PRESSED native on the existing script tick. No new detours.
+          +#[cfg(windows)]
+          +mod darner_pad {
+          +    use super::Addr;
+          +    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+          +    use std::time::{Duration, Instant};
+          +    use larp_hle::{input, settings::menu};
+          +
+          +    static ENABLED: AtomicBool = AtomicBool::new(false);
+          +    const PRESSED: Addr = Addr(0x4bcf600); // existing modsig resolver key
+          +    const ACTIONS: [(u32, [u32; 3]); 9] = [
+          +        (menu::UP,        [0x911CB09E, 0x0DC15ADD, 0x6319DB71]),
+          +        (menu::DOWN,      [0x4403F97F, 0xB1DA5574, 0x05CA7C52]),
+          +        (menu::LEFT,      [0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4]),
+          +        (menu::RIGHT,     [0x65F9EC5B, 0x82A9B758, 0xDEB34313]),
+          +        (menu::CONFIRM,   [0x43DBF61F, 0x37933367, 0xC7B5340A]),
+          +        (menu::BACK,      [0x308588E6, 0x22A3B800, 0x156F7119]),
+          +        (menu::SHOP_KEY,  [0xD596CFB0, 0x771D6E13, 0x7C0162C0]),
+          +        (menu::PREV_PAGE, [0xCBD5B26E, 0xE624C062, 0xE885EF16]),
+          +        (menu::NEXT_PAGE, [0x110AD1D2, 0x91E9231C, 0x17BEC168]),
+          +    ];
+          +
+          +    struct State {
+          +        armed: bool,
+          +        previous: u32,
+          +        last: Option<Instant>,
+          +        since: Option<Instant>,
+          +        warned: bool,
+          +    }
+          +
+          +    static STATE: Mutex<State> = Mutex::new(State {
+          +        armed: false, previous: 0, last: None, since: None, warned: false,
+          +    });
+          +
+          +    pub fn enable() {
+          +        ENABLED.store(true, Ordering::Release);
+          +        crate::shopphonepage::enable_darner_isolation();
+          +    }
+          +
+          +    // Do not accept the Cross press used to launch the application
+          +    // (or any other held button) until every mapped button is released.
+          +    fn ready(armed: &mut bool, held: u32) -> bool {
+          +        if !*armed && held == 0 {
+          +            *armed = true;
+          +        }
+          +        *armed
+          +    }
+          +
+          +    pub fn tick(image: usize) {
+          +        if !ENABLED.load(Ordering::Acquire) {
+          +            return;
+          +        }
+          +        let Ok(mut state) = STATE.try_lock() else { return };
+          +        if !input::native_phone_active() {
+          +            state.armed = false;
+          +            state.previous = 0;
+          +            state.last = None;
+          +            return;
+          +        }
+          +        let now = Instant::now();
+          +        if state.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(15)) {
+          +            return;
+          +        }
+          +        state.last = Some(now);
+          +
+          +        // Refuse to call an unverified or missing handler.
+          +        let at = if crate::modaddr::resolving() { image + PRESSED } else { 0 };
+          +        if at == 0 {
+          +            if !state.warned {
+          +                tracing::warn!("DarnerPad: resolved IS_CONTROL_PRESSED unavailable");
+          +                state.warned = true;
+          +            }
+          +            return;
+          +        }
+          +
+          +        let mut held = 0;
+          +        for (action, hashes) in ACTIONS {
+          +            // SAFETY: this is the existing shop script tick; modsig has
+          +            // resolved the native handler. Parameters are (pad 0, action hash).
+          +            if hashes.into_iter().any(|hash| unsafe {
+          +                crate::shop::call(at, &[0, u64::from(hash)])[0] as u32 != 0
+          +            }) {
+          +                held |= action;
+          +            }
+          +        }
+          +        // Keep the stock phone's button event filter armed while this
+          +        // page is ours, including the release of a closing button.
+          +        crate::shopphonepage::darner_input_capture();
+          +        if !ready(&mut state.armed, held) {
+          +            return;
+          +        }
+          +        let stamp = state.since.get_or_insert(now).elapsed().as_micros() as u64;
+          +        if held != state.previous {
+          +            tracing::info!("DarnerPad: held {held:#x}");
+          +            state.previous = held;
+          +        }
+          +        input::native_phone_sample(held, stamp);
+          +    }
+          +
+          +    #[test]
+          +    fn opening_press_must_be_released() {
+          +        let mut armed = false;
+          +        assert!(!ready(&mut armed, menu::CONFIRM));
+          +        assert!(!ready(&mut armed, menu::DOWN));
+          +        assert!(ready(&mut armed, 0));
+          +        assert!(ready(&mut armed, menu::CONFIRM));
+          +        armed = false;
+          +        assert!(!ready(&mut armed, menu::BACK));
+          +    }
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn enable_darner_pad() {
+          +    darner_pad::enable();
+          +}
+          +
+           /// On the shop's hook (a script thread, inside a native call).
+           pub fn tick(image: usize, original: usize) {
+               if larp_gpu::frametimes::world_began_at().is_some() {
+          +        #[cfg(windows)]
+          +        darner_pad::tick(image);
+                   return;
+               }
+               static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+          --- a/apps/larp/src/shopphonepage.rs
+          +++ b/apps/larp/src/shopphonepage.rs
+          @@ -266,6 +266,78 @@
+           }
+           
+           static SHARED: std::sync::OnceLock<PhoneCalls> = std::sync::OnceLock::new();
+          +
+          +// Only the Darner fallback opts in. The stock phone's completed UI event
+          +// query is already observed here: discard its button-press events while
+          +// VC Network owns the screen, without hiding calls or other messages.
+          +static DARNER_ISOLATION: AtomicBool = AtomicBool::new(false);
+          +static DARNER_CAPTURE_UNTIL: AtomicU64 = AtomicU64::new(0);
+          +const PHONE_BUTTON_PRESS: u32 = 0xb841_988c;
+          +const RELEASE_GRACE_MS: u64 = 220;
+          +
+          +pub(crate) fn enable_darner_isolation() {
+          +    DARNER_ISOLATION.store(true, Ordering::Release);
+          +    tracing::info!("DarnerPad: phone button event isolation enabled");
+          +}
+          +
+          +pub(crate) fn darner_input_capture() {
+          +    DARNER_CAPTURE_UNTIL.store(crate::shop::now_ms().saturating_add(RELEASE_GRACE_MS), Ordering::Release);
+          +}
+          +
+          +fn suppress_button_event(kind: u32, enabled: bool, home: bool, open: bool, now: u64, deadline: u64) -> bool {
+          +    enabled && home && kind == PHONE_BUTTON_PRESS && (open || (deadline != 0 && now <= deadline))
+          +}
+          +
+          +#[test]
+          +fn darner_phone_filter_only_consumes_button_events_while_owned_or_releasing() {
+          +    let press = PHONE_BUTTON_PRESS;
+          +    assert!(suppress_button_event(press, true, true, true, 1000, 0));
+          +    assert!(suppress_button_event(press, true, true, false, 1100, 1200));
+          +    assert!(!suppress_button_event(press, true, true, false, 1201, 1200));
+          +    assert!(!suppress_button_event(press, false, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(press, true, false, true, 1000, 1200));
+          +    assert!(!suppress_button_event(0x9847_50e7, true, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(0xdd43_96c6, true, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(press, true, true, false, 0, 0));
+          +}
+          +
+          +/// On the already-completed phone event read, not on a new hook. The
+          +/// original handler still runs exactly once; only the known press event's
+          +/// return flag changes. The existing checked word reader validates the
+          +/// message address. No gameplay controls are disabled globally.
+          +unsafe fn isolate_darner_event(ctx: *mut Context) -> bool {
+          +    if !DARNER_ISOLATION.load(Ordering::Acquire) || menu::screen() != Screen::Home {
+          +        return false;
+          +    }
+          +    let now = crate::shop::now_ms();
+          +    let deadline = DARNER_CAPTURE_UNTIL.load(Ordering::Acquire);
+          +    let open = menu::phone_page_open();
+          +    if !open && (deadline == 0 || now > deadline) {
+          +        return false;
+          +    }
+          +    // SAFETY: called only by phone_event with a live native frame.
+          +    unsafe {
+          +        if ctx.is_null() || (*ctx).argc < 2 || (*ctx).args.is_null() || (*ctx).results.is_null()
+          +            || *(*ctx).results & 0xff == 0
+          +        {
+          +            return false;
+          +        }
+          +        let message = *(*ctx).args.add(1);
+          +        let Some(kind) = word(message).map(|v| v as u32) else { return false };
+          +        if !suppress_button_event(kind, true, true, open, now, deadline) {
+          +            return false;
+          +        }
+          +        // The result's low byte is the event-present flag as used by
+          +        // on_phone_event. Leave the rest of the result and message intact.
+          +        *(*ctx).results &= !0xff_u64;
+          +        static BLOCKED: AtomicU64 = AtomicU64::new(0);
+          +        let n = BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+          +        if n <= 20 || n % 100 == 0 {
+          +            tracing::info!("DarnerPad: blocked stock phone button event #{n} ({kind:#010x})");
+          +        }
+          +        true
+          +    }
+          +}
+           
+           pub(crate) fn install_shared(image: usize) {
+               use crate::{phonegrid, shop, shoprooms};
+          @@ -339,6 +411,9 @@
+                       original(ctx);
+                   }
+                   if phone {
+          +            if isolate_darner_event(ctx) {
+          +                return;
+          +            }
+                       crate::shop::on_phone_event((*ctx).argc, (*ctx).args, (*ctx).results);
+                       // Pages may change without reopening the phone.
+                       read_slot = !(*ctx).results.is_null() && *(*ctx).results & 255 != 0;
+          PATCH_EOF
+          git apply --check --ignore-whitespace DarnerInputIsolation.patch
+          git apply --ignore-whitespace DarnerInputIsolation.patch
+          cat > DarnerSaveObserver.patch <<'PATCH_EOF'
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -172,7 +172,15 @@
+               if let Ok(d) = std::env::var("PHONEMOD_PANEL_DUMP") {
+                   larp_hle::overlay::dump_to(home(dir).join(d));
+               }
+          -    match larp_hle::modules::xgamesave::install(base, home(dir).join("phonemod-saves")) {
+          +    let save_dir = home(dir).join("phonemod-saves");
+          +    let saves = if file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +        .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) {
+          +        let native = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          +        larp_hle::modules::xgamesave::install_darner(save_dir, &native.join("vise.log"))
+          +    } else {
+          +        larp_hle::modules::xgamesave::install(base, save_dir)
+          +    };
+          +    match saves {
+                   Ok(()) => {}
+                   Err(e) => tracing::warn!("phonemod: saves: {e}; businesses and the empire are not kept per save"),
+               }
+          --- a/apps/larp/src/modsave.rs
+          +++ b/apps/larp/src/modsave.rs
+          @@ -208,6 +208,10 @@
+               }
+               let from = {
+                   let s = STORE.lock().unwrap_or_else(|e| e.into_inner());
+          +        if xgamesave::darner_observer() && (s.noticed.is_some() || s.loads != xgamesave::last_load().0) {
+          +            tracing::warn!("DarnerSave: ignored commit before the current loaded world was applied");
+          +            return;
+          +        }
+                   s.container.as_ref().map_or_else(|| "-".to_owned(), |c| format!("{c} version {}", s.version))
+               };
+               let mut lines = owners_lines();
+          @@ -633,6 +637,7 @@
+               let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
+               let first = !READY.load(Ordering::Acquire) && s.noticed.is_none() && GENERATION.load(Ordering::Acquire) == 0;
+               if first {
+          +        if xgamesave::darner_observer() && seen.is_none() { return; }
+                   let stale = seen.as_ref().is_some_and(|v| of_another_game(v, clock));
+                   if stale && s.doubt.get_or_insert_with(Instant::now).elapsed().as_secs() < DOUBT_SECS {
+                       NEXT_MS.store(now + 1000, Ordering::Relaxed);
+          --- a/apps/larp/src/shopquit.rs
+          +++ b/apps/larp/src/shopquit.rs
+          @@ -64,7 +64,10 @@
+               if was == Step::Refused && asked.is_none() && quit::watched() && quit::view().0 == Stage::Asks {
+                   *step = Step::Idle;
+               }
+          -    *step = next(*step, asked, writes, now);
+          +    *step = if asked == Some(Ask::Save) && larp_hle::modules::xgamesave::darner_observer()
+          +        && !crate::modsave::ready() && matches!(*step, Step::Idle | Step::Refused) {
+          +        Step::Refused
+          +    } else { next(*step, asked, writes, now) };
+               if *step != was {
+                   tracing::info!("quit: {was:?} -> {:?}", *step);
+                   match *step {
+          @@ -118,6 +121,8 @@
+                   tracing::info!("quit: the window is told to close");
+                   // SAFETY: the callback above keeps to its contract.
+                   unsafe { EnumWindows(each, 0) };
+          +        // Darner owns its save queue and graceful shutdown. Never force-kill it.
+          +        if larp_hle::modules::xgamesave::darner_observer() { return; }
+                   std::thread::sleep(std::time::Duration::from_secs(6));
+                   tracing::info!("quit: still there after 6 s: ended");
+                   std::thread::sleep(std::time::Duration::from_millis(200));
+          --- a/crates/larp-hle/src/modules/xgamesave.rs
+          +++ b/crates/larp-hle/src/modules/xgamesave.rs
+          @@ -92,6 +92,8 @@
+           static ON_WRITE: std::sync::OnceLock<fn(&SaveSeen)> = std::sync::OnceLock::new();
+           
+           /// How many loads (large reads) there were, and the last one.
+          +pub fn darner_observer() -> bool { false }
+          +
+           pub fn last_load() -> (u64, Option<SaveSeen>) {
+               LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+           }
+          --- a/crates/phonemod-hle/src/modules/xgamesave.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave.rs
+          @@ -41,6 +41,16 @@
+           static LOADED: Mutex<(u64, Option<SaveSeen>)> = Mutex::new((0, None));
+           static ON_WRITE: OnceLock<fn(&SaveSeen)> = OnceLock::new();
+           static MOD_DIR: OnceLock<PathBuf> = OnceLock::new();
+          +mod darner_observer;
+          +static DARNER_OBSERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+          +pub fn darner_observer() -> bool { DARNER_OBSERVER.load(Ordering::Acquire) }
+          +pub fn install_darner(mod_dir: PathBuf, vise_log: &std::path::Path) -> Result<(),String> {
+          +    DARNER_OBSERVER.store(true,Ordering::Release);
+          +    std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+          +    let _=MOD_DIR.set(mod_dir);
+          +    darner_observer::start(vise_log)
+          +}
+          +
+           
+           /// How many loads there were, and the last one.
+           pub fn last_load() -> (u64, Option<SaveSeen>) {
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          @@ -0,0 +1,32 @@
+          +fn slot(s: &str) -> Option<&str> {
+          +    let n=s.strip_prefix("SARC")?;
+          +    (n.len()==4 && n.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+          +}
+          +pub fn load_line(line: &str) -> Option<&str> {
+          +    let (_, rest)=line.split_once("save blob: ")?;
+          +    let (name, rest)=rest.split_once(" read by the title (")?;
+          +    if !rest.ends_with(", new generation") { return None; }
+          +    slot(name)
+          +}
+          +pub fn commit_line(line: &str) -> Option<&str> {
+          +    let (_, rest)=line.split_once(" INFO darner_pc::system::saves: saves: ")?;
+          +    let (name, tail)=rest.split_once(": ")?;
+          +    if !tail.ends_with(": Ok(())") { return None; }
+          +    let (parts, tail)=tail.split_once(" parts, ")?;
+          +    let (bytes, tail)=tail.split_once(" bytes, after ")?;
+          +    let ms=tail.strip_suffix(" ms: Ok(())")?;
+          +    if parts.parse::<u32>().ok()? == 0 || bytes.parse::<u64>().ok()? < 65536 || ms.parse::<u64>().is_err() { return None; }
+          +    slot(name)
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    #[test] fn recognizes_only_real_story_success() {
+          +        assert_eq!(commit_line("2026-12-28T03:16:17.433441Z  INFO darner_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Ok(())"),Some("SARC0003"));
+          +        assert_eq!(commit_line("2026-12-28T03:15:53.497477Z  INFO darner_pc::system::saves: saves: Player: 2 parts, 2308 bytes, after 19 ms: Ok(())"),None);
+          +        assert_eq!(commit_line(" INFO darner_pc::system::saves: saves: SARC0015: 3 parts, 616665 bytes, after 22 ms: Err(failed)"),None);
+          +        assert_eq!(load_line("[INFO] save blob: SARC0015 read by the title (read_async, caller +0x6CBC81D6E): 0 of ours, new generation"),Some("SARC0015"));
+          +        assert_eq!(load_line("[INFO] save blob: SARC0015 read by the title (read_async, caller +0x6CBC81D6E): 0 of ours, same load"),None);
+          +    }
+          +}
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          @@ -0,0 +1,127 @@
+          +// Darner 2026.12.25.01 + VISE 1.1.0: the runner bypasses the console
+          +// object vtable. Observe its explicit successful commit messages instead.
+          +// No game-save writes, hook replacements, or guessed native addresses.
+          +use super::{names, seen, LOADED, MOD_DIR, ON_WRITE};
+          +use std::fs::{self, File};
+          +use std::io::{self, Read, Seek, SeekFrom};
+          +use std::path::{Path, PathBuf};
+          +use std::time::{Duration, SystemTime};
+          +
+          +#[path = "darner_events.rs"]
+          +mod events;
+          +use events::{load_line, commit_line};
+          +
+          +fn newest_native(root: &Path) -> io::Result<(PathBuf,SystemTime)> {
+          +    let mut candidates=Vec::new();
+          +    for entry in fs::read_dir(root)? {
+          +        let Ok(entry)=entry else { continue };
+          +        let name=entry.file_name();
+          +        let name=name.to_string_lossy();
+          +        if !name.starts_with("darner-play-") || !name.ends_with("-native.log") { continue; }
+          +        let Ok(meta)=entry.metadata() else { continue };
+          +        if !meta.is_file() { continue; }
+          +        let Ok(created)=meta.created().or_else(|_|meta.modified()) else { continue };
+          +        if created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
+          +            candidates.push((entry.path(),created));
+          +        }
+          +    }
+          +    candidates.sort_by_key(|(_,t)| *t);
+          +    candidates.pop().ok_or_else(||io::Error::other("no fresh native play log"))
+          +}
+          +
+          +struct Tail {
+          +    file: File,
+          +    pos: u64,
+          +    partial: Vec<u8>,
+          +}
+          +impl Tail {
+          +    fn new(mut file: File, skip_existing: bool) -> io::Result<Self> {
+          +        let pos=file.seek(if skip_existing { SeekFrom::End(0) } else { SeekFrom::Start(0) })?;
+          +        Ok(Self{file,pos,partial:Vec::new()})
+          +    }
+          +    fn poll(&mut self, mut line: impl FnMut(&str)) -> io::Result<()> {
+          +        if self.file.metadata()?.len()<self.pos { return Err(io::Error::other("log was truncated")); }
+          +        let mut buf=[0u8; 16384];
+          +        for _ in 0..32 {
+          +            let n=self.file.read(&mut buf)?;
+          +            if n==0 { break; }
+          +            self.pos+=n as u64;
+          +            self.partial.extend_from_slice(&buf[..n]);
+          +            let mut start=0;
+          +            for i in 0..self.partial.len() {
+          +                if self.partial[i]==b'\n' {
+          +                    let s=String::from_utf8_lossy(&self.partial[start..i]);
+          +                    line(s.trim_end_matches('\r'));
+          +                    start=i+1;
+          +                }
+          +            }
+          +            self.partial.drain(..start);
+          +            if self.partial.len()>262144 {return Err(io::Error::other("unexpectedly long log line"));}
+          +        }
+          +        Ok(())
+          +    }
+          +}
+          +
+          +pub(super) fn start(vise_log: &Path) -> Result<(),String> {
+          +    let root=std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?;
+          +    let (path,started)=newest_native(&PathBuf::from(root).join("darner").join("logs")).map_err(|e|e.to_string())?;
+          +    let mut file=File::open(&path).map_err(|e|e.to_string())?;
+          +    let mut head=[0u8;4096];
+          +    let size=file.read(&mut head).map_err(|e|e.to_string())?;
+          +    let header=String::from_utf8_lossy(&head[..size]);
+          +    if !header.contains("darner_pc::start: the game's PC version") { return Err("native log header not recognized".into()); }
+          +    let vf=File::open(vise_log).map_err(|e|format!("VISE log: {e}"))?;
+          +    let modified=vf.metadata().and_then(|m|m.modified()).map_err(|e|e.to_string())?;
+          +    if started.duration_since(modified).is_ok_and(|d|d>Duration::from_secs(10)) {
+          +        return Err("VISE log older than current Darner session".into());
+          +    }
+          +    let mut commits=Tail::new(file,true).map_err(|e|e.to_string())?;
+          +    let mut loads=Tail::new(vf,false).map_err(|e|e.to_string())?;
+          +    tracing::info!("DarnerSave: observing current native log {} and {}",path.display(),vise_log.display());
+          +    std::thread::Builder::new().name("darner-save-observer".into()).spawn(move ||{
+          +        let mut bootstrap=false;
+          +        loop {
+          +            let load_result=loads.poll(|line|{
+          +                if line.contains("vise_core bootstrap started;") { bootstrap=true; }
+          +                if !bootstrap {return;}
+          +                if let Some(name)=load_line(line) {
+          +                    let version=names().as_ref().and_then(|n|n.versions.get(name).copied()).unwrap_or(0);
+          +                    let mut loaded=LOADED.lock().unwrap_or_else(|e|e.into_inner());
+          +                    loaded.0=loaded.0.saturating_add(1);
+          +                    loaded.1=Some(seen(name,version));
+          +                    tracing::info!("DarnerSave: current story load {name}");
+          +                }
+          +            });
+          +            if let Err(e)=load_result { tracing::warn!("DarnerSave: stopped reading VISE log: {e}"); return; }
+          +            let commit_result=commits.poll(|line|{
+          +                let Some(name)=commit_line(line) else {return};
+          +                let Some(callback)=ON_WRITE.get() else {return};
+          +                if LOADED.lock().unwrap_or_else(|e|e.into_inner()).1.is_none() {
+          +                    tracing::warn!("DarnerSave: commit {name} ignored; no verified loaded slot");
+          +                    return;
+          +                }
+          +                let version={
+          +                    let mut g=names();
+          +                    let Some(n)=g.as_mut() else {return};
+          +                    let v=n.versions.entry(name.to_owned()).or_insert(0);
+          +                    *v=v.saturating_add(1);
+          +                    let version=*v;
+          +                    let text:String=n.versions.iter().map(|(k,v)|format!("{k} {v}\n")).collect();
+          +                    if let Some(dir)=MOD_DIR.get() {
+          +                        if let Err(e)=fs::write(dir.join("versions.txt"),text) {
+          +                            tracing::warn!("DarnerSave: version log not written: {e}");
+          +                            return;
+          +                        }
+          +                    }
+          +                    version
+          +                };
+          +                tracing::info!("DarnerSave: confirmed native commit {name}, version {version}");
+          +                callback(&seen(name,version));
+          +            });
+          +            if let Err(e)=commit_result {tracing::warn!("DarnerSave: stopped reading native log: {e}");return;}
+          +            std::thread::sleep(Duration::from_millis(250));
+          +        }
+          +    }).map_err(|e|e.to_string())?;
+          +    Ok(())
+          +}
+          +
+          PATCH_EOF
+          git apply --check --ignore-whitespace DarnerSaveObserver.patch
+          git apply --ignore-whitespace DarnerSaveObserver.patch
+      - name: Install Windows GNU toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - name: Install Rust version required by VC Network
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rust-src --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test save log event parser
+        shell: pwsh
+        run: |
+          rustc +1.98.1 --edition 2024 --test crates/phonemod-hle/src/modules/xgamesave/darner_events.rs -o darner-events-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\darner-events-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build replacement DLL
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 build --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod
+          mkdir -p darner-output
+          cp target/x86_64-pc-windows-gnu/release/phonemod.dll darner-output/phonemod-v7.dll
+      - name: Upload replacement DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCNetwork-Darner-Save-Fix
+          path: darner-output/phonemod-v7.dll
+          if-no-files-found: error
