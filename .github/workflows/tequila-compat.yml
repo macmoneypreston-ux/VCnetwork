@@ -1251,6 +1251,61 @@ jobs:
           STARTUP_EOF
           git apply --check --ignore-whitespace TequilaStartupV5.patch
           git apply --ignore-whitespace TequilaStartupV5.patch
+      - name: Apply Tequila V6 player-log location fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > TequilaLogLocationV6.patch <<'LOG_LOCATION_EOF'
+          --- a/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          @@ -20,6 +20,14 @@
+               slot(name)
+           }
+           
+          +
+          +// Tequila's updated runner can place the live native log in the player's
+          +// data directory even when the UI is configured for Base. Keep the
+          +// existing installation paths and validate each candidate's session.
+          +pub fn tequila_log_dirs(root: &std::path::Path) -> [std::path::PathBuf; 5] {
+          +    [root.to_path_buf(), root.join("native"), root.join("logs"),
+          +     root.join("native").join("logs"), root.join("data").join("7952987A").join("logs")]
+          +}
+           
+           // Tequila truncates/rewrites a fixed native log file. A reused file can
+           // retain its old creation time, so identify the session by its UTC log
+          @@ -100,6 +108,18 @@
+                   assert_eq!(vise_save_hook(&format!("{start}{failed}{start}{ready}")),Ready);
+                   assert_eq!(vise_save_hook(&format!("{start}[INFO] save blob: installed via title QueryApiImpl at +0x1234 (story saves carry the scripts' blobs)")),Ready);
+               }
+          +    #[test] fn finds_updated_tequila_player_log_location() {
+          +        use std::path::Path;
+          +        let root=Path::new("tequila-n");
+          +        let dirs=tequila_log_dirs(root);
+          +        assert_eq!(dirs[0],root);
+          +        assert_eq!(dirs[1],root.join("native"));
+          +        assert_eq!(dirs[2],root.join("logs"));
+          +        assert_eq!(dirs[3],root.join("native").join("logs"));
+          +        assert_eq!(dirs[4],root.join("data").join("7952987A").join("logs"));
+          +        assert!(tequila_header_seconds("2026-12-30T03:40:08.675056Z  INFO tequila_pc::start: the game's PC version, build dc9231d5cbbd-20261229012030").is_some());
+          +        assert_eq!(commit_line("2026-12-30T03:41:31.245279Z  INFO tequila_pc::system::saves: saves: SARC0015: 3 parts, 618953 bytes, after 25 ms: Ok(())"),Some("SARC0015"));
+          +    }
+               #[test] fn identifies_tequila_session_by_utc_header() {
+                   assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::start: the game's PC version, build demo"),Some(1798439376));
+                   assert_eq!(tequila_header_seconds("2024-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),Some(1709164800));
+          --- a/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          @@ -100,7 +100,7 @@
+               let (path,started)=if let Some(root)=tequila {
+                   // Only fresh, known native-log names below this installation.
+                   let process=process_created().ok_or("could not verify native process creation")?;
+          -        [root.to_path_buf(), root.join("native"), root.join("logs"), root.join("native").join("logs")]
+          +        events::tequila_log_dirs(root)
+                       .iter().filter_map(|dir|newest_native(dir,true,Some(process)).ok()).max_by_key(|(_,t)|*t)
+                       .ok_or("no fresh Tequila native log; save persistence refused")?
+               } else {
+          LOG_LOCATION_EOF
+          git apply --check TequilaLogLocationV6.patch
+          git apply TequilaLogLocationV6.patch
       - name: Install Windows GNU toolchain
         uses: msys2/setup-msys2@v2
         with:
@@ -1298,6 +1353,6 @@ jobs:
       - name: Upload replacement DLL
         uses: actions/upload-artifact@v4
         with:
-          name: VCNetwork-Tequila-v5
+          name: VCNetwork-Tequila-v6
           path: tequila-output/
           if-no-files-found: error
