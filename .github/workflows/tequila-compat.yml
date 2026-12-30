@@ -1125,6 +1125,132 @@ jobs:
           BASE_EOF
           git apply --check --ignore-whitespace TequilaBaseV4.patch
           git apply --ignore-whitespace TequilaBaseV4.patch
+      - name: Apply VISE startup sequencing fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > TequilaStartupV5.patch <<'STARTUP_EOF'
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -159,6 +159,14 @@
+                       tracing::warn!("Tequila compatibility: VISE script bridge not ready; VC Network off");
+                       return;
+                   }
+          +        let parent = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          +        let root = if parent.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("native")) {
+          +            parent.parent().unwrap_or(parent)
+          +        } else { parent };
+          +        if let Err(e)=larp_hle::modules::xgamesave::wait_tequila_vise(root) {
+          +            tracing::warn!("Tequila: {e}; VC Network off to preserve save compatibility");
+          +            return;
+          +        }
+               }
+               crate::modaddr::set_in_dll(crate::world::tick);
+               if let Err(e) = crate::modaddr::init(base, file.as_deref(), true) {
+          --- a/crates/phonemod-hle/src/modules/xgamesave.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave.rs
+          @@ -50,6 +50,10 @@
+               std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+               let _=MOD_DIR.set(mod_dir);
+               darner_observer::start(vise_log, None)
+          +}
+          +
+          +pub fn wait_tequila_vise(root: &std::path::Path) -> Result<(),String> {
+          +    darner_observer::wait_vise_save_hook(root)
+           }
+           
+           pub fn install_tequila_base(mod_dir: PathBuf, root: &std::path::Path) -> Result<(),String> {
+          --- a/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          @@ -234,3 +234,36 @@
+               }).map_err(|e|e.to_string())?;
+               Ok(())
+           }
+          +
+          +// The VISE save-hook worker uses a multi-site transaction that can fail
+          +// while another DLL is patching title code. Wait until its success line
+          +// for this process BEFORE initializing any VC Network hooks.
+          +pub(super) fn wait_vise_save_hook(root: &Path) -> Result<(),String> {
+          +    use events::{ViseSaveHook, vise_save_hook};
+          +    let process=process_created().ok_or("could not verify process creation for VISE")?;
+          +    let path=root.join("vise.log");
+          +    let wait=std::time::Instant::now();
+          +    tracing::info!("Tequila: waiting for VISE save hook before installing VC Network hooks");
+          +    loop {
+          +        if let Ok(meta)=fs::metadata(&path) {
+          +            if meta.is_file() && meta.len()<=8*1024*1024
+          +                && meta.modified().is_ok_and(|m|!process.duration_since(m).is_ok_and(|d|d>Duration::from_secs(2)))
+          +            {
+          +                if let Ok(log)=fs::read_to_string(&path) {
+          +                    match vise_save_hook(&log) {
+          +                        ViseSaveHook::Ready => {
+          +                            tracing::info!("Tequila: VISE save hook ready; VC Network can initialize");
+          +                            return Ok(());
+          +                        }
+          +                        ViseSaveHook::Failed => return Err("VISE reported a failed save hook before VC Network installed any game hooks".into()),
+          +                        ViseSaveHook::Waiting => {}
+          +                    }
+          +                }
+          +            }
+          +        }
+          +        if wait.elapsed()>Duration::from_secs(600) {
+          +            return Err("VISE did not report a successful save hook within 10 minutes".into());
+          +        }
+          +        std::thread::sleep(Duration::from_millis(100));
+          +    }
+          +}
+          --- a/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          @@ -60,9 +60,46 @@
+               Some(days * 86_400 + h * 3_600 + minute * 60 + sec)
+           }
+           
+          +// VISE 1.2.1 reports its hook result only after all save redirects are
+          +// installed (or rolled back). Ignore messages outside the latest bootstrap.
+          +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+          +pub enum ViseSaveHook { Waiting, Ready, Failed }
+          +pub fn vise_save_hook(log: &str) -> ViseSaveHook {
+          +    let mut active=false;
+          +    let mut result=ViseSaveHook::Waiting;
+          +    for line in log.lines() {
+          +        if line.starts_with("[INFO] vise_core bootstrap started;") {
+          +            active=true;
+          +            result=ViseSaveHook::Waiting;
+          +        } else if active {
+          +            if line == "[INFO] save blob: installed over the runner's save functions"
+          +                || (line.starts_with("[INFO] save blob: installed via title QueryApiImpl at +0x")
+          +                    && line.ends_with("(story saves carry the scripts' blobs)")) {
+          +                result=ViseSaveHook::Ready;
+          +            } else if line.starts_with("[WARN] save blob: not installed over the runner's save functions:") {
+          +                result=ViseSaveHook::Failed;
+          +            }
+          +        }
+          +    }
+          +    result
+          +}
+          +
+           #[cfg(test)]
+           mod tests {
+               use super::*;
+          +    #[test] fn waits_for_current_vise_save_hook() {
+          +        use ViseSaveHook::*;
+          +        let start="[INFO] vise_core bootstrap started; version=1.2.1; root=test\n";
+          +        let ready="[INFO] save blob: installed over the runner's save functions\n";
+          +        let failed="[WARN] save blob: not installed over the runner's save functions: a title save function could not be changed\n";
+          +        assert_eq!(vise_save_hook(ready),Waiting);
+          +        assert_eq!(vise_save_hook(start),Waiting);
+          +        assert_eq!(vise_save_hook(&format!("{start}{ready}")),Ready);
+          +        assert_eq!(vise_save_hook(&format!("{start}{ready}{start}")),Waiting);
+          +        assert_eq!(vise_save_hook(&format!("{start}{failed}")),Failed);
+          +        assert_eq!(vise_save_hook(&format!("{start}{failed}{start}{ready}")),Ready);
+          +        assert_eq!(vise_save_hook(&format!("{start}[INFO] save blob: installed via title QueryApiImpl at +0x1234 (story saves carry the scripts' blobs)")),Ready);
+          +    }
+               #[test] fn identifies_tequila_session_by_utc_header() {
+                   assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::start: the game's PC version, build demo"),Some(1798439376));
+                   assert_eq!(tequila_header_seconds("2024-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),Some(1709164800));
+          STARTUP_EOF
+          git apply --check --ignore-whitespace TequilaStartupV5.patch
+          git apply --ignore-whitespace TequilaStartupV5.patch
       - name: Install Windows GNU toolchain
         uses: msys2/setup-msys2@v2
         with:
@@ -1172,6 +1298,6 @@ jobs:
       - name: Upload replacement DLL
         uses: actions/upload-artifact@v4
         with:
-          name: VCNetwork-Tequila-v4
+          name: VCNetwork-Tequila-v5
           path: tequila-output/
           if-no-files-found: error
