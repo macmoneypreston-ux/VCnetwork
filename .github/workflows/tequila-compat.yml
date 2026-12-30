@@ -498,7 +498,7 @@ jobs:
                (READS.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
           --- /dev/null
           +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
-          @@ -0,0 +1,37 @@
+          @@ -0,0 +1,85 @@
           +fn slot(s: &str) -> Option<&str> {
           +    let n=s.strip_prefix("SARC")?;
           +    (n.len()==4 && n.bytes().all(|b| b.is_ascii_digit())).then_some(s)
@@ -521,14 +521,62 @@ jobs:
           +    slot(name)
           +}
           +
+          +
+          +// Tequila truncates/rewrites a fixed native log file. A reused file can
+          +// retain its old creation time, so identify the session by its UTC log
+          +// header, not by file creation metadata. Seconds precision suffices;
+          +// process creation is compared with a one-second rounding allowance.
+          +pub fn tequila_header_seconds(line: &str) -> Option<u64> {
+          +    if !line.contains(" INFO tequila_pc::start: the game's PC version") {
+          +        return None;
+          +    }
+          +    let stamp = line.split_ascii_whitespace().next()?.strip_suffix('Z')?;
+          +    let (date, clock) = stamp.split_once('T')?;
+          +    let mut d = date.split('-');
+          +    let y = d.next()?.parse::<u64>().ok()?;
+          +    let m = d.next()?.parse::<usize>().ok()?;
+          +    let day = d.next()?.parse::<u64>().ok()?;
+          +    if d.next().is_some() || !(1970..=2100).contains(&y) || !(1..=12).contains(&m) {
+          +        return None;
+          +    }
+          +    fn leap(y: u64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+          +    let mut months = [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+          +    if leap(y) { months[1] = 29; }
+          +    if day == 0 || day > months[m-1] { return None; }
+          +    let mut t = clock.split(':');
+          +    let h = t.next()?.parse::<u64>().ok()?;
+          +    let minute = t.next()?.parse::<u64>().ok()?;
+          +    let sec = t.next()?;
+          +    if t.next().is_some() || h > 23 || minute > 59 { return None; }
+          +    let sec = if let Some((whole, fraction)) = sec.split_once('.') {
+          +        if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+          +            return None;
+          +        }
+          +        whole
+          +    } else { sec };
+          +    let sec = sec.parse::<u64>().ok()?;
+          +    if sec > 59 { return None; }
+          +    let days = (1970..y).map(|yr| if leap(yr) { 366u64 } else { 365u64 }).sum::<u64>()
+          +        + months[..m-1].iter().sum::<u64>() + day - 1;
+          +    Some(days * 86_400 + h * 3_600 + minute * 60 + sec)
+          +}
+          +
           +#[cfg(test)]
           +mod tests {
           +    use super::*;
+          +    #[test] fn identifies_tequila_session_by_utc_header() {
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::start: the game's PC version, build demo"),Some(1798439376));
+          +        assert_eq!(tequila_header_seconds("2024-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),Some(1709164800));
+          +        assert_eq!(tequila_header_seconds("2026-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO darner_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.abcZ  INFO tequila_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::system::saves: saves: 7 slots"),None);
+          +    }
           +    #[test] fn recognizes_only_real_story_success() {
           +        assert_eq!(commit_line("2026-12-28T03:16:17.433441Z  INFO darner_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Ok(())"),Some("SARC0003"));
           +        assert_eq!(commit_line("2026-12-28T03:15:53.497477Z  INFO darner_pc::system::saves: saves: Player: 2 parts, 2308 bytes, after 19 ms: Ok(())"),None);
           +        assert_eq!(commit_line(" INFO darner_pc::system::saves: saves: SARC0015: 3 parts, 616665 bytes, after 22 ms: Err(failed)"),None);
-          +        // Tequila commit format candidate: same structured save event, different runner.
+          +        // Tequila v0.8.2 upstream saves.rs emits the same structured success event.
           +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Ok(())"),Some("SARC0003"));
           +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Err(failed)"),None);
           +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: 7 slots, 3041401 bytes, in C:\\saves"),None);
@@ -538,7 +586,7 @@ jobs:
           +}
           --- /dev/null
           +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
-          @@ -0,0 +1,138 @@
+          @@ -0,0 +1,168 @@
           +// Darner 2026.12.25.01 + VISE 1.1.0: the runner bypasses the console
           +// object vtable. Observe its explicit successful commit messages instead.
           +// No game-save writes, hook replacements, or guessed native addresses.
@@ -550,9 +598,38 @@ jobs:
           +
           +#[path = "darner_events.rs"]
           +mod events;
-          +use events::{load_line, commit_line};
+          +use events::{load_line, commit_line, tequila_header_seconds};
           +
-          +fn newest_native(root: &Path, tequila: bool) -> io::Result<(PathBuf,SystemTime)> {
+          +#[cfg(windows)]
+          +fn process_created() -> Option<SystemTime> {
+          +    use windows_sys::Win32::Foundation::FILETIME;
+          +    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+          +    let zero=FILETIME { dwLowDateTime:0, dwHighDateTime:0 };
+          +    let (mut created,mut exited,mut kernel,mut user)=(zero,zero,zero,zero);
+          +    // SAFETY: this process and four initialized output cells.
+          +    if unsafe { GetProcessTimes(GetCurrentProcess(),&mut created,&mut exited,&mut kernel,&mut user) } == 0 { return None; }
+          +    let ticks=(u64::from(created.dwHighDateTime)<<32)|u64::from(created.dwLowDateTime);
+          +    let since_epoch=ticks.checked_sub(116_444_736_000_000_000)?;
+          +    std::time::UNIX_EPOCH.checked_add(Duration::from_nanos(since_epoch.checked_mul(100)?))
+          +}
+          +#[cfg(not(windows))]
+          +fn process_created() -> Option<SystemTime> { None }
+          +
+          +fn tequila_session(path: &Path, process: SystemTime) -> Option<SystemTime> {
+          +    let mut file=File::open(path).ok()?;
+          +    let mut buf=[0u8;4096];
+          +    let n=file.read(&mut buf).ok()?;
+          +    let header=String::from_utf8_lossy(&buf[..n]);
+          +    let sec=header.lines().find_map(tequila_header_seconds)?;
+          +    let stamp=std::time::UNIX_EPOCH.checked_add(Duration::from_secs(sec))?;
+          +    // Startup headers cannot predate this process; the timestamp was
+          +    // rounded down to whole seconds. A future header is also rejected.
+          +    if process.duration_since(stamp).is_ok_and(|d|d>Duration::from_secs(1))
+          +        || stamp.duration_since(SystemTime::now()).is_ok_and(|d|d>Duration::from_secs(1)) { return None; }
+          +    Some(stamp)
+          +}
+          +
+          +fn newest_native(root: &Path, tequila: bool, process: Option<SystemTime>) -> io::Result<(PathBuf,SystemTime)> {
           +    let mut candidates=Vec::new();
           +    for entry in fs::read_dir(root)? {
           +        let Ok(entry)=entry else { continue };
@@ -565,7 +642,7 @@ jobs:
           +        let Ok(meta)=entry.metadata() else { continue };
           +        if !meta.is_file() { continue; }
           +        let Ok(created)=meta.created().or_else(|_|meta.modified()) else { continue };
-          +        if created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
+          +        if tequila || created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
           +            candidates.push((entry.path(),created));
           +        }
           +    }
@@ -609,12 +686,13 @@ jobs:
           +pub(super) fn start(vise_log: &Path, tequila: Option<&Path>) -> Result<(),String> {
           +    let (path,started)=if let Some(root)=tequila {
           +        // Only fresh, known native-log names below this installation.
+          +        let process=process_created().ok_or("could not verify native process creation")?;
           +        [root.to_path_buf(), root.join("native"), root.join("logs"), root.join("native").join("logs")]
-          +            .iter().filter_map(|dir|newest_native(dir,true).ok()).max_by_key(|(_,t)|*t)
+          +            .iter().filter_map(|dir|newest_native(dir,true,Some(process)).ok()).max_by_key(|(_,t)|*t)
           +            .ok_or("no fresh Tequila native log; save persistence refused")?
           +    } else {
           +        let root=std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?;
-          +        newest_native(&PathBuf::from(root).join("darner").join("logs"),false).map_err(|e|e.to_string())?
+          +        newest_native(&PathBuf::from(root).join("darner").join("logs"),false,None).map_err(|e|e.to_string())?
           +    };
           +    let mut file=File::open(&path).map_err(|e|e.to_string())?;
           +    let mut head=[0u8;4096];
@@ -625,7 +703,7 @@ jobs:
           +    let vf=File::open(vise_log).map_err(|e|format!("VISE log: {e}"))?;
           +    let modified=vf.metadata().and_then(|m|m.modified()).map_err(|e|e.to_string())?;
           +    if started.duration_since(modified).is_ok_and(|d|d>Duration::from_secs(10)) {
-          +        return Err("VISE log older than current Darner session".into());
+          +        return Err("VISE log older than current native session".into());
           +    }
           +    let mut commits=Tail::new(file,true).map_err(|e|e.to_string())?;
           +    let mut loads=Tail::new(vf,false).map_err(|e|e.to_string())?;
@@ -798,6 +876,6 @@ jobs:
       - name: Upload replacement DLL
         uses: actions/upload-artifact@v4
         with:
-          name: VCNetwork-Tequila-Candidate
+          name: VCNetwork-Tequila-v2
           path: tequila-output/
           if-no-files-found: error
