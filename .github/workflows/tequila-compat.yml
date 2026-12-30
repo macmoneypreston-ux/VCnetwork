@@ -850,6 +850,281 @@ jobs:
           PATCH_EOF
           git apply --check --ignore-whitespace TequilaCompatibility.patch
           git apply --ignore-whitespace TequilaCompatibility.patch
+      - name: Apply Tequila Base save observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > TequilaBaseV4.patch <<'BASE_EOF'
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -194,7 +194,14 @@
+                   let root = if native.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("native")) {
+                       native.parent().unwrap_or(native)
+                   } else { native };
+          -        larp_hle::modules::xgamesave::install_tequila(save_dir, root)
+          +        let in_native = native.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("native"))
+          +            || file.as_deref().and_then(Path::file_name).and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("tequila-native.exe"));
+          +        if in_native {
+          +            larp_hle::modules::xgamesave::install_tequila(save_dir, root)
+          +        } else {
+          +            tracing::info!("Tequila Base: observe committed save directories and VISE loads");
+          +            larp_hle::modules::xgamesave::install_tequila_base(save_dir, root)
+          +        }
+               } else if file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+                   .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) {
+                   let native = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          --- a/crates/phonemod-hle/src/modules/xgamesave.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave.rs
+          @@ -42,6 +42,7 @@
+           static ON_WRITE: OnceLock<fn(&SaveSeen)> = OnceLock::new();
+           static MOD_DIR: OnceLock<PathBuf> = OnceLock::new();
+           mod darner_observer;
+          +mod base_records;
+           static DARNER_OBSERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+           pub fn darner_observer() -> bool { DARNER_OBSERVER.load(Ordering::Acquire) }
+           pub fn install_darner(mod_dir: PathBuf, vise_log: &std::path::Path) -> Result<(),String> {
+          @@ -49,6 +50,13 @@
+               std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+               let _=MOD_DIR.set(mod_dir);
+               darner_observer::start(vise_log, None)
+          +}
+          +
+          +pub fn install_tequila_base(mod_dir: PathBuf, root: &std::path::Path) -> Result<(),String> {
+          +    DARNER_OBSERVER.store(true,Ordering::Release);
+          +    std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+          +    let _=MOD_DIR.set(mod_dir);
+          +    darner_observer::start_base(root)
+           }
+           
+           pub fn install_tequila(mod_dir: PathBuf, root: &std::path::Path) -> Result<(),String> {
+          --- a/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          @@ -53,7 +53,9 @@
+                   let Ok(meta)=entry.metadata() else { continue };
+                   if !meta.is_file() { continue; }
+                   let Ok(created)=meta.created().or_else(|_|meta.modified()) else { continue };
+          -        if tequila || created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
+          +        if tequila {
+          +            if let Some(stamp)=process.and_then(|p|tequila_session(&entry.path(),p)) {candidates.push((entry.path(),stamp));}
+          +        } else if created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
+                       candidates.push((entry.path(),created));
+                   }
+               }
+          @@ -166,3 +168,69 @@
+               Ok(())
+           }
+           
+          +
+          +// Base's atomic version-directory commit is independent of VISE's own
+          +// native hooks. Only the loaded story slot and completed filesystem
+          +// revisions are observed. A failed/ambiguous read never creates a commit.
+          +pub(super) fn start_base(root: &Path) -> Result<(),String> {
+          +    let process=process_created().ok_or("could not verify Base process creation")?;
+          +    let vise_log=root.join("vise.log");
+          +    let vf=File::open(&vise_log).map_err(|e|format!("VISE log: {e}"))?;
+          +    let modified=vf.metadata().and_then(|m|m.modified()).map_err(|e|e.to_string())?;
+          +    if process.duration_since(modified).is_ok_and(|d|d>Duration::from_secs(10)) {
+          +        return Err("VISE log older than current Base session".into());
+          +    }
+          +    let data=std::env::var_os("LARP_DATA_DIR").filter(|s|!s.is_empty()).map(PathBuf::from).unwrap_or_else(||root.join("data"));
+          +    let saves=data.join("7952987A").join("saves");
+          +    let mut previous=super::base_records::scan(&saves).map_err(|e|format!("Base save directory {}: {e}",saves.display()))?;
+          +    if previous.is_empty() {return Err(format!("no validated Base story saves under {}",saves.display()));}
+          +    let mut loads=Tail::new(vf,false).map_err(|e|e.to_string())?;
+          +    tracing::info!("BaseSave: observing {} ({} existing story slots) and {}",saves.display(),previous.len(),vise_log.display());
+          +    std::thread::Builder::new().name("base-save-observer".into()).spawn(move ||{
+          +        let mut bootstrap=false;
+          +        loop {
+          +            if let Err(e)=loads.poll(|line|{
+          +                if line.contains("vise_core bootstrap started;") {bootstrap=true;}
+          +                if !bootstrap {return;}
+          +                if let Some(name)=load_line(line) {
+          +                    let version=names().as_ref().and_then(|n|n.versions.get(name).copied()).unwrap_or(0);
+          +                    let mut loaded=LOADED.lock().unwrap_or_else(|e|e.into_inner());
+          +                    loaded.0=loaded.0.saturating_add(1);
+          +                    loaded.1=Some(seen(name,version));
+          +                    tracing::info!("BaseSave: current story load {name}");
+          +                }
+          +            }) {tracing::warn!("BaseSave: stopped reading VISE log: {e}");return;}
+          +            if let Ok(now)=super::base_records::scan(&saves) {
+          +                for name in super::base_records::advances(&previous,&now) {
+          +                    let Some(callback)=ON_WRITE.get() else {continue};
+          +                    if LOADED.lock().unwrap_or_else(|e|e.into_inner()).1.is_none() {continue;}
+          +                    let version={
+          +                        let mut g=names();
+          +                        let Some(n)=g.as_mut() else {continue};
+          +                        let v=n.versions.entry(name.clone()).or_insert(0);
+          +                        *v=v.saturating_add(1);
+          +                        let version=*v;
+          +                        let text:String=n.versions.iter().map(|(k,v)|format!("{k} {v}\n")).collect();
+          +                        if let Some(dir)=MOD_DIR.get() {
+          +                            if let Err(e)=fs::write(dir.join("versions.txt"),text) {
+          +                                tracing::warn!("BaseSave: version log not written: {e}");
+          +                                continue;
+          +                            }
+          +                        }
+          +                        version
+          +                    };
+          +                    tracing::info!("BaseSave: confirmed committed story revision {name}, version {version}");
+          +                    callback(&seen(&name,version));
+          +                }
+          +                // Keep old observations when a file is temporarily locked
+          +                // or a version is incomplete; never count a reappearance.
+          +                for (name,(path,v)) in now {
+          +                    let replace=previous.get(&name).is_none_or(|(old,n)|old==&path && v>*n);
+          +                    if replace {previous.insert(name,(path,v));}
+          +                }
+          +            }
+          +            std::thread::sleep(Duration::from_millis(250));
+          +        }
+          +    }).map_err(|e|e.to_string())?;
+          +    Ok(())
+          +}
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/base_records.rs
+          @@ -0,0 +1,139 @@
+          +// Read-only observation of Tequila Base 0.8.2 committed version directories.
+          +// The base runner stages vN.new, writes and flushes blobs/count/manifest,
+          +// then atomically renames to vN. Never modify the game's files.
+          +use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+          +
+          +pub type Snapshot = BTreeMap<String, (PathBuf, u64)>;
+          +fn slot(s: &str) -> bool {
+          +    s.strip_prefix("SARC").is_some_and(|n| n.len()==4 && n.bytes().all(|b| b.is_ascii_digit()))
+          +}
+          +fn plain(meta: &fs::Metadata) -> bool {
+          +    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return false; } }
+          +    !meta.is_symlink()
+          +}
+          +fn directories(root: &Path) -> io::Result<Vec<PathBuf>> {
+          +    let mut out = Vec::new();
+          +    for entry in fs::read_dir(root)? {
+          +        let entry=entry?;
+          +        let m=fs::symlink_metadata(entry.path())?;
+          +        if plain(&m) && m.is_dir() { out.push(entry.path()); }
+          +    }
+          +    Ok(out)
+          +}
+          +fn version(s: &str) -> Option<u64> {
+          +    let d=s.strip_prefix('v')?;
+          +    if d.starts_with('0') || d.is_empty() || !d.bytes().all(|c|c.is_ascii_digit()) { return None }
+          +    d.parse().ok()
+          +}
+          +fn expected_folder(s: &str) -> String {
+          +    let hash=s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h,b|(h^u64::from(b)).wrapping_mul(0x100_0000_01b3));
+          +    format!("{s}~{hash:016x}")
+          +}
+          +fn bounded_read(path: &Path, max: u64) -> Option<Vec<u8>> {
+          +    let m=fs::symlink_metadata(path).ok()?;
+          +    if !plain(&m) || !m.is_file() || m.len()>max {return None;}
+          +    fs::read(path).ok().filter(|b|b.len() as u64<=max)
+          +}
+          +fn fields(mut bytes: &[u8]) -> Option<Vec<&str>> {
+          +    let mut out=Vec::new();
+          +    while !bytes.is_empty() {
+          +        let n=u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+          +        bytes=bytes.get(4..)?;
+          +        out.push(std::str::from_utf8(bytes.get(..n)?).ok()?);
+          +        bytes=bytes.get(n..)?;
+          +        if out.len()>1026 {return None;}
+          +    }
+          +    Some(out)
+          +}
+          +fn complete(path: &Path, name: &str) -> bool {
+          +    let Some(manifest)=bounded_read(&path.join("manifest"), 256*1024) else {return false};
+          +    let Some(f)=fields(&manifest) else {return false};
+          +    if f.len()<3 || f[0]!=name {return false;}
+          +    let count=f.len()-2;
+          +    if bounded_read(&path.join("blobs"),4).as_deref()!=Some(&(count as u32).to_le_bytes()[..]) {return false;}
+          +    let mut total=0u64;
+          +    for i in 0..count {
+          +        let Ok(m)=fs::symlink_metadata(path.join(i.to_string())) else {return false};
+          +        if !plain(&m) || !m.is_file() {return false;}
+          +        total=total.saturating_add(m.len());
+          +    }
+          +    (65536..=256*1024*1024).contains(&total)
+          +}
+          +pub fn scan(saves: &Path) -> io::Result<Snapshot> {
+          +    let mut result=Snapshot::new();
+          +    let mut provider: Option<PathBuf>=None;
+          +    for user in directories(saves)? {
+          +        let id=user.file_name().and_then(|s|s.to_str()).unwrap_or("");
+          +        if id.len()!=16 || !id.bytes().all(|b|b.is_ascii_hexdigit()) {continue;}
+          +        for config in directories(&user)? {
+          +            for container in directories(&config)? {
+          +                let Some(folder)=container.file_name().and_then(|s|s.to_str()) else {continue};
+          +                let Some((name,_))=folder.split_once('~') else {continue};
+          +                if !slot(name) || !folder.eq_ignore_ascii_case(&expected_folder(name)) {continue;}
+          +                let mut best=0;
+          +                for dir in directories(&container)? {
+          +                    let Some(v)=dir.file_name().and_then(|s|s.to_str()).and_then(version) else {continue};
+          +                    if v>best && complete(&dir,name) {best=v;}
+          +                }
+          +                if best==0 {continue;}
+          +                if provider.as_ref().is_some_and(|p|p!=&config) {
+          +                    return Err(io::Error::other("multiple story-save providers; refusing ambiguous writes"));
+          +                }
+          +                provider=Some(config.clone());
+          +                result.insert(name.to_owned(),(container,best));
+          +            }
+          +        }
+          +    }
+          +    Ok(result)
+          +}
+          +pub fn advances(previous: &Snapshot, now: &Snapshot) -> Vec<String> {
+          +    now.iter().filter_map(|(name,(path,v))| match previous.get(name) {
+          +        Some((old,n)) if old==path && v>n => Some(name.clone()),
+          +        None if *v==1 && previous.values().next().is_some_and(|(old,_)|old.parent()==path.parent()) => Some(name.clone()),
+          +        _=>None,
+          +    }).collect()
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    fn staged(root:&Path, slot:&str, version:&str, complete:bool) -> PathBuf {
+          +        let dir=root.join("0000000000000001").join("default").join(expected_folder(slot)).join(version);
+          +        fs::create_dir_all(&dir).unwrap();
+          +        let mut manifest=Vec::new();
+          +        for s in [slot,"Story","blob"] {
+          +            manifest.extend_from_slice(&(s.len() as u32).to_le_bytes()); manifest.extend_from_slice(s.as_bytes());
+          +        }
+          +        fs::write(dir.join("manifest"),manifest).unwrap();
+          +        fs::write(dir.join("blobs"),1u32.to_le_bytes()).unwrap();
+          +        if complete {fs::write(dir.join("0"),vec![0;65536]).unwrap();}
+          +        dir
+          +    }
+          +    #[test] fn scans_only_completed_story_commits() {
+          +        let root=std::env::temp_dir().join(format!("vc-base-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+          +        staged(&root,"SARC0015","v4",true);
+          +        let old=scan(&root).unwrap();
+          +        assert_eq!(old["SARC0015"].1,4);
+          +        staged(&root,"SARC0015","v5.new",true);
+          +        staged(&root,"SARC0015","v6",false);
+          +        assert!(advances(&old,&scan(&root).unwrap()).is_empty());
+          +        staged(&root,"SARC0015","v7",true);
+          +        let now=scan(&root).unwrap();
+          +        assert_eq!(advances(&old,&now),vec!["SARC0015"]);
+          +        assert!(advances(&now,&now).is_empty());
+          +        staged(&root,"SARC0003","v1",true);
+          +        assert_eq!(advances(&now,&scan(&root).unwrap()),vec!["SARC0003"]);
+          +        fs::remove_dir_all(root).unwrap();
+          +    }
+          +    #[test] fn refuses_ambiguous_provider() {
+          +        let root=std::env::temp_dir().join(format!("vc-base-ambiguous-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+          +        let first=staged(&root,"SARC0015","v4",true);
+          +        let user=root.join("0000000000000001");
+          +        let other=user.join("other");
+          +        fs::create_dir_all(&other).unwrap();
+          +        fs::rename(first.parent().unwrap(),other.join(expected_folder("SARC0015"))).unwrap();
+          +        staged(&root,"SARC0015","v5",true);
+          +        assert!(scan(&root).is_err());
+          +        fs::remove_dir_all(root).unwrap();
+          +    }
+          +}
+          BASE_EOF
+          git apply --check --ignore-whitespace TequilaBaseV4.patch
+          git apply --ignore-whitespace TequilaBaseV4.patch
       - name: Install Windows GNU toolchain
         uses: msys2/setup-msys2@v2
         with:
@@ -868,6 +1143,13 @@ jobs:
           rustc +1.98.1 --edition 2024 --test crates/phonemod-hle/src/modules/xgamesave/darner_events.rs -o darner-events-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\darner-events-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Base story save revision observer
+        shell: pwsh
+        run: |
+          rustc +1.98.1 --edition 2024 --test crates/phonemod-hle/src/modules/xgamesave/base_records.rs -o base-records-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\base-records-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test controller release and phone event ownership
         shell: msys2 {0}
@@ -890,6 +1172,6 @@ jobs:
       - name: Upload replacement DLL
         uses: actions/upload-artifact@v4
         with:
-          name: VCNetwork-Tequila-v3
+          name: VCNetwork-Tequila-v4
           path: tequila-output/
           if-no-files-found: error
