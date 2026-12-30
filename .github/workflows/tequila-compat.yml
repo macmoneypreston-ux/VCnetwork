@@ -467,6 +467,20 @@ jobs:
            pub fn last_load() -> (u64, Option<SaveSeen>) {
                LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone()
            }
+          --- a/crates/phonemod-gpu/src/phonescreen.rs
+          +++ b/crates/phonemod-gpu/src/phonescreen.rs
+          @@ -9,8 +9,10 @@
+           mod text;
+           #[cfg(target_os = "linux")]
+           pub mod text;
+          +// The same renderer is used on Windows and Linux. Export draw for the shared contact-picture regression test.
+          +pub use page::draw;
+           #[cfg(target_os = "linux")]
+          -pub use page::{draw, region};
+          +pub use page::region;
+           #[cfg(target_os = "linux")]
+           pub use png::icon_rgba;
+           #[path = "phonescreen/pill.rs"]
           --- a/crates/phonemod-hle/src/input.rs
           +++ b/crates/phonemod-hle/src/input.rs
           @@ -225,6 +225,26 @@
@@ -876,6 +890,6 @@ jobs:
       - name: Upload replacement DLL
         uses: actions/upload-artifact@v4
         with:
-          name: VCNetwork-Tequila-v2
+          name: VCNetwork-Tequila-v3
           path: tequila-output/
           if-no-files-found: error
