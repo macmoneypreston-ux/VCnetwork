@@ -1,0 +1,1696 @@
+name: Build VC Network 1.9.0 Tequila compatibility V8
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/tequila-vc19-v8.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out exact VC Network 1.9.0 source
+        uses: actions/checkout@v4
+        with:
+          repository: boink821-ux/VCnetwork
+          ref: a152b8ac90b103a36a1336c84543f50a9ae94832
+          persist-credentials: false
+      - name: Apply Tequila compatibility patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config core.autocrlf false
+          git checkout-index --all --force
+          cat > TequilaCompatibility.patch <<'PATCH_EOF'
+          diff --git a/apps/larp/src/modsave.rs b/apps/larp/src/modsave.rs
+          index 5af3e27..93f7419 100644
+          --- a/apps/larp/src/modsave.rs
+          +++ b/apps/larp/src/modsave.rs
+          @@ -220,6 +220,10 @@ fn saved(seen: &SaveSeen) {
+               }
+               let from = {
+                   let s = STORE.lock().unwrap_or_else(|e| e.into_inner());
+          +        if xgamesave::darner_observer() && (s.noticed.is_some() || s.loads != xgamesave::last_load().0) {
+          +            tracing::warn!("DarnerSave: ignored commit before the current loaded world was applied");
+          +            return;
+          +        }
+                   s.container.as_ref().map_or_else(|| "-".to_owned(), |c| format!("{c} version {}", s.version))
+               };
+               let mut lines = owners_lines();
+          @@ -671,6 +675,7 @@ pub(crate) unsafe fn tick(image: usize, handler: usize, now: u64) {
+               let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
+               let first = !READY.load(Ordering::Acquire) && s.noticed.is_none() && GENERATION.load(Ordering::Acquire) == 0;
+               if first {
+          +        if xgamesave::darner_observer() && seen.is_none() { return; }
+                   let stale = seen.as_ref().is_some_and(|v| of_another_game(v, clock));
+                   if stale && s.doubt.get_or_insert_with(Instant::now).elapsed().as_secs() < DOUBT_SECS {
+                       NEXT_MS.store(now + 1000, Ordering::Relaxed);
+          diff --git a/apps/larp/src/shophome.rs b/apps/larp/src/shophome.rs
+          index 98cbee3..52a4dfa 100644
+          --- a/apps/larp/src/shophome.rs
+          +++ b/apps/larp/src/shophome.rs
+          @@ -864,6 +864,12 @@ unsafe fn step(image: usize, handler: usize, now: u64) {
+               }
+           }
+           
+          +/// The on-foot wake-time chooser, not the unrelated wardrobe chooser.
+          +#[allow(dead_code)]
+          +pub(crate) fn waking_choice() -> bool {
+          +    CHOOSE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|c| !c.phone)
+          +}
+          +
+           /// The wake time being chosen, a step: true while it holds the home's line.
+           /// Left/Right an hour less or more, A the sleep (the lie-down, else at once),
+           /// B back; gone after 30 s idle or 3 m away.
+          diff --git a/apps/larp/src/shopphonepage.rs b/apps/larp/src/shopphonepage.rs
+          index 853071a..aba2be3 100644
+          --- a/apps/larp/src/shopphonepage.rs
+          +++ b/apps/larp/src/shopphonepage.rs
+          @@ -267,6 +267,78 @@ struct PhoneCalls {
+           
+           static SHARED: std::sync::OnceLock<PhoneCalls> = std::sync::OnceLock::new();
+           
+          +// Only the Darner fallback opts in. The stock phone's completed UI event
+          +// query is already observed here: discard its button-press events while
+          +// VC Network owns the screen, without hiding calls or other messages.
+          +static DARNER_ISOLATION: AtomicBool = AtomicBool::new(false);
+          +static DARNER_CAPTURE_UNTIL: AtomicU64 = AtomicU64::new(0);
+          +const PHONE_BUTTON_PRESS: u32 = 0xb841_988c;
+          +const RELEASE_GRACE_MS: u64 = 220;
+          +
+          +pub(crate) fn enable_darner_isolation() {
+          +    DARNER_ISOLATION.store(true, Ordering::Release);
+          +    tracing::info!("DarnerPad: phone button event isolation enabled");
+          +}
+          +
+          +pub(crate) fn darner_input_capture() {
+          +    DARNER_CAPTURE_UNTIL.store(crate::shop::now_ms().saturating_add(RELEASE_GRACE_MS), Ordering::Release);
+          +}
+          +
+          +fn suppress_button_event(kind: u32, enabled: bool, home: bool, open: bool, now: u64, deadline: u64) -> bool {
+          +    enabled && home && kind == PHONE_BUTTON_PRESS && (open || (deadline != 0 && now <= deadline))
+          +}
+          +
+          +#[test]
+          +fn darner_phone_filter_only_consumes_button_events_while_owned_or_releasing() {
+          +    let press = PHONE_BUTTON_PRESS;
+          +    assert!(suppress_button_event(press, true, true, true, 1000, 0));
+          +    assert!(suppress_button_event(press, true, true, false, 1100, 1200));
+          +    assert!(!suppress_button_event(press, true, true, false, 1201, 1200));
+          +    assert!(!suppress_button_event(press, false, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(press, true, false, true, 1000, 1200));
+          +    assert!(!suppress_button_event(0x9847_50e7, true, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(0xdd43_96c6, true, true, true, 1000, 1200));
+          +    assert!(!suppress_button_event(press, true, true, false, 0, 0));
+          +}
+          +
+          +/// On the already-completed phone event read, not on a new hook. The
+          +/// original handler still runs exactly once; only the known press event's
+          +/// return flag changes. The existing checked word reader validates the
+          +/// message address. No gameplay controls are disabled globally.
+          +unsafe fn isolate_darner_event(ctx: *mut Context) -> bool {
+          +    if !DARNER_ISOLATION.load(Ordering::Acquire) || menu::screen() != Screen::Home {
+          +        return false;
+          +    }
+          +    let now = crate::shop::now_ms();
+          +    let deadline = DARNER_CAPTURE_UNTIL.load(Ordering::Acquire);
+          +    let open = menu::phone_page_open();
+          +    if !open && (deadline == 0 || now > deadline) {
+          +        return false;
+          +    }
+          +    // SAFETY: called only by phone_event with a live native frame.
+          +    unsafe {
+          +        if ctx.is_null() || (*ctx).argc < 2 || (*ctx).args.is_null() || (*ctx).results.is_null()
+          +            || *(*ctx).results & 0xff == 0
+          +        {
+          +            return false;
+          +        }
+          +        let message = *(*ctx).args.add(1);
+          +        let Some(kind) = word(message).map(|v| v as u32) else { return false };
+          +        if !suppress_button_event(kind, true, true, open, now, deadline) {
+          +            return false;
+          +        }
+          +        // The result's low byte is the event-present flag as used by
+          +        // on_phone_event. Leave the rest of the result and message intact.
+          +        *(*ctx).results &= !0xff_u64;
+          +        static BLOCKED: AtomicU64 = AtomicU64::new(0);
+          +        let n = BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+          +        if n <= 20 || n % 100 == 0 {
+          +            tracing::info!("DarnerPad: blocked stock phone button event #{n} ({kind:#010x})");
+          +        }
+          +        true
+          +    }
+          +}
+          +
+           pub(crate) fn install_shared(image: usize) {
+               use crate::{phonegrid, shop, shoprooms};
+               let calls = PhoneCalls {
+          @@ -339,6 +411,9 @@ extern "win64" fn phone_event(ctx: *mut Context, handler: usize) {
+                       original(ctx);
+                   }
+                   if phone {
+          +            if isolate_darner_event(ctx) {
+          +                return;
+          +            }
+                       crate::shop::on_phone_event((*ctx).argc, (*ctx).args, (*ctx).results);
+                       // Pages may change without reopening the phone.
+                       read_slot = !(*ctx).results.is_null() && *(*ctx).results & 255 != 0;
+          diff --git a/apps/larp/src/shopprompt.rs b/apps/larp/src/shopprompt.rs
+          index f5ec923..8d3d02f 100644
+          --- a/apps/larp/src/shopprompt.rs
+          +++ b/apps/larp/src/shopprompt.rs
+          @@ -155,6 +155,18 @@ pub(crate) fn offer(src: Source, what: Option<(f32, String)>) {
+               resolve(&mut s);
+           }
+           
+          +/// A fresh, actually selected property interaction. The read-only Tequila
+          +/// input adapter uses it to restrict the fallback to doors and homes.
+          +#[allow(dead_code)]
+          +pub(crate) fn selected_property() -> Option<String> {
+          +    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+          +    let src = s.shown?;
+          +    if !matches!(src, Source::Door | Source::Home) { return None; }
+          +    s.offers[src as usize].as_ref()
+          +        .filter(|o| o.at.elapsed() < FRESH && o.line.starts_with("Hold Y"))
+          +        .map(|o| o.line.clone())
+          +}
+          +
+           /// Whether Y was held at `src`'s line since its last call.
+           pub(crate) fn pressed(src: Source) -> bool {
+               let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+          diff --git a/apps/larp/src/shopquit.rs b/apps/larp/src/shopquit.rs
+          index 63e7890..2cd6909 100644
+          --- a/apps/larp/src/shopquit.rs
+          +++ b/apps/larp/src/shopquit.rs
+          @@ -64,7 +64,10 @@ pub(crate) fn tick(now: u64) {
+               if was == Step::Refused && asked.is_none() && quit::watched() && quit::view().0 == Stage::Asks {
+                   *step = Step::Idle;
+               }
+          -    *step = next(*step, asked, writes, now);
+          +    *step = if asked == Some(Ask::Save) && larp_hle::modules::xgamesave::darner_observer()
+          +        && !crate::modsave::ready() && matches!(*step, Step::Idle | Step::Refused) {
+          +        Step::Refused
+          +    } else { next(*step, asked, writes, now) };
+               if *step != was {
+                   tracing::info!("quit: {was:?} -> {:?}", *step);
+                   match *step {
+          @@ -118,6 +121,8 @@ fn close() {
+                   tracing::info!("quit: the window is told to close");
+                   // SAFETY: the callback above keeps to its contract.
+                   unsafe { EnumWindows(each, 0) };
+          +        // Darner owns its save queue and graceful shutdown. Never force-kill it.
+          +        if larp_hle::modules::xgamesave::darner_observer() { return; }
+                   std::thread::sleep(std::time::Duration::from_secs(6));
+                   tracing::info!("quit: still there after 6 s: ended");
+                   std::thread::sleep(std::time::Duration::from_millis(200));
+          diff --git a/apps/phonemod/Cargo.toml b/apps/phonemod/Cargo.toml
+          index 112de8c..75215e7 100644
+          --- a/apps/phonemod/Cargo.toml
+          +++ b/apps/phonemod/Cargo.toml
+          @@ -32,6 +32,7 @@ windows-sys = { workspace = true, features = [
+               "Win32_System_SystemServices",
+               "Win32_System_ProcessStatus",
+               "Win32_System_Threading",
+          +    "Win32_UI_Input_KeyboardAndMouse",
+               "Win32_UI_WindowsAndMessaging",
+           ] }
+           
+          diff --git a/apps/phonemod/src/front.rs b/apps/phonemod/src/front.rs
+          index f1b27a0..d056b2d 100644
+          --- a/apps/phonemod/src/front.rs
+          +++ b/apps/phonemod/src/front.rs
+          @@ -3,7 +3,7 @@
+           /// For the log. A release has its number here ("1.8.0"), a build in between
+           /// says which one it came after; BUILD goes up with every build given out.
+           const RELEASE: &str = "1.9.0";
+          -const BUILD: &str = "dev347";
+          +const BUILD: &str = "dev347-tequila-v8";
+           
+           use std::path::{Path, PathBuf};
+           use std::time::Instant;
+          @@ -154,30 +154,86 @@ fn run(dir: &Path) {
+               };
+               let file = larp_hle::runtime::image_path(base);
+               tracing::info!("phonemod: the title is at {base:#x} after {} ms ({})", started.elapsed().as_millis(), file.as_deref().map_or("no file".into(), |f| f.display().to_string()));
+          +    let tequila = file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +        .is_some_and(|n| n.eq_ignore_ascii_case("tequila.exe") || n.eq_ignore_ascii_case("tequila-native.exe"));
+          +    if tequila {
+          +        larp_loader::protect_existing_hooks();
+          +        tracing::info!("Tequila compatibility: do not replace existing mod hooks");
+          +        // The VISE script and phone host must already be ready. Do not install
+          +        // a competing PLAYER_PED_ID hook while it is still loading.
+          +        if !crate::vicehook::wait_tequila_host() {
+          +            tracing::warn!("Tequila compatibility: VISE script bridge not ready; VC Network off");
+          +            return;
+          +        }
+          +        let parent = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          +        let root = if parent.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("native")) {
+          +            parent.parent().unwrap_or(parent)
+          +        } else { parent };
+          +        if let Err(e)=larp_hle::modules::xgamesave::wait_tequila_vise(root) {
+          +            tracing::warn!("Tequila: {e}; VC Network off to preserve save compatibility");
+          +            return;
+          +        }
+          +    }
+               crate::modaddr::set_in_dll(crate::world::tick);
+               if let Err(e) = crate::modaddr::init(base, file.as_deref(), true) {
+                   crate::vicehook::warn_if_loaded();
+                   tracing::warn!("phonemod: off: {e}");
+                   return;
+               }
+          -    match larp_hle::input::install(base) {
+          +    if tequila {
+          +        crate::world::enable_tequila_pad();
+          +        tracing::info!("Tequila: read-only phone and property input (no GameInput hook); property patch test");
+          +    } else { match larp_hle::input::install(base) {
+                   Ok(()) => {
+                       if crate::shopphonepage::enable_test_dnd() {
+                           larp_hle::input::set_test_call_clock(crate::shopphonepage::test_call_age);
+                       }
+                   }
+          +        Err(e) if e == "the title imports no GameInputCreate"
+          +            && file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +                .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) =>
+          +        {
+          +            crate::world::enable_darner_pad();
+          +            tracing::info!("phonemod: native phone input fallback enabled");
+          +        }
+                   Err(e) => tracing::warn!("phonemod: input: {e}; the shop page cannot be opened from the pad"),
+               }
+          +    }
+               if let Ok(d) = std::env::var("PHONEMOD_PANEL_DUMP") {
+                   larp_hle::overlay::dump_to(home(dir).join(d));
+               }
+          -    match larp_hle::modules::xgamesave::install(base, home(dir).join("phonemod-saves")) {
+          +    let save_dir = home(dir).join("phonemod-saves");
+          +    let saves = if tequila {
+          +        let native = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          +        let root = if native.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("native")) {
+          +            native.parent().unwrap_or(native)
+          +        } else { native };
+          +        let in_native = native.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("native"))
+          +            || file.as_deref().and_then(Path::file_name).and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("tequila-native.exe"));
+          +        if in_native {
+          +            larp_hle::modules::xgamesave::install_tequila(save_dir, root)
+          +        } else {
+          +            tracing::info!("Tequila Base: observe committed save directories and VISE loads");
+          +            larp_hle::modules::xgamesave::install_tequila_base(save_dir, root)
+          +        }
+          +    } else if file.as_deref().and_then(Path::file_name).and_then(|n| n.to_str())
+          +        .is_some_and(|n| n.eq_ignore_ascii_case("darner.exe")) {
+          +        let native = file.as_deref().and_then(Path::parent).unwrap_or(dir);
+          +        larp_hle::modules::xgamesave::install_darner(save_dir, &native.join("vise.log"))
+          +    } else {
+          +        larp_hle::modules::xgamesave::install(base, save_dir)
+          +    };
+          +    match saves {
+                   Ok(()) => {}
+          +        Err(e) if tequila => {
+          +            tracing::warn!("Tequila: save observer unavailable ({e}); VC Network off to protect progress");
+          +            return;
+          +        }
+                   Err(e) => tracing::warn!("phonemod: saves: {e}; businesses and the empire are not kept per save"),
+               }
+               // Before the phone's grid is first drawn, and before a casino.dll asks.
+               crate::casinohost::start(dir);
+          -    if !crate::vicehook::install(base) {
+          +    if !crate::vicehook::install(base, tequila) {
+                   tracing::warn!("phonemod: off: the shop did not start");
+                   return;
+               }
+          diff --git a/apps/phonemod/src/vicehook.rs b/apps/phonemod/src/vicehook.rs
+          index 8ebbe26..f56ec8f 100644
+          --- a/apps/phonemod/src/vicehook.rs
+          +++ b/apps/phonemod/src/vicehook.rs
+          @@ -23,7 +23,7 @@ fn is_vicehook(path: &Path) -> bool {
+                   .is_some_and(|name| name.eq_ignore_ascii_case("ViceHook.dll"))
+           }
+           
+          -fn standalone() -> Option<(PathBuf, Module)> {
+          +fn host_copy(bridge: bool) -> Option<(PathBuf, Module)> {
+               // The common case needs no enumeration. A positive basename lookup alone
+               // is ambiguous: VISE can load a second DLL with exactly the same name.
+               // SAFETY: static terminated name, borrowed handle used only for a null check.
+          @@ -69,13 +69,27 @@ fn standalone() -> Option<(PathBuf, Module)> {
+                   }
+                   let host = Module(held);
+                   // SAFETY: the module reference lives until dropped or registered.
+          -        if held == module && unsafe { GetProcAddress(held, s!("vise_compat_vicehook_init")) }.is_none() {
+          +        if held == module && unsafe { GetProcAddress(held, s!("vise_compat_vicehook_init")) }.is_some() == bridge {
+                       return Some((path, host));
+                   }
+               }
+               None
+           }
+           
+          +fn standalone() -> Option<(PathBuf, Module)> { host_copy(false) }
+          +
+          +pub(super) fn wait_tequila_host() -> bool {
+          +    let start = Instant::now();
+          +    while start.elapsed() < Duration::from_secs(30) {
+          +        let core = unsafe { GetModuleHandleW(w!("vise_core.dll")) };
+          +        if !core.is_null() && host_copy(true).is_some_and(|(_, host)| exports(&host).is_some()) {
+          +            return true;
+          +        }
+          +        std::thread::sleep(Duration::from_millis(100));
+          +    }
+          +    false
+          +}
+          +
+           // Standalone ViceHook script API adapted from Solilord's PandaMart PR #2.
+           // VISE's compatibility shim is deliberately excluded by standalone().
+           type Register = unsafe extern "C" fn(HMODULE, extern "C" fn());
+          @@ -180,8 +194,13 @@ pub(super) fn check_api() {
+               }
+           }
+           
+          -pub(super) fn install(base: usize) -> bool {
+          -    let Some((_, host)) = standalone() else {
+          +pub(super) fn install(base: usize, tequila: bool) -> bool {
+          +    let selected = if tequila { host_copy(true) } else { standalone() };
+          +    let Some((_, host)) = selected else {
+          +        if tequila {
+          +            tracing::warn!("Tequila: VISE script host disappeared, no direct hook installed");
+          +            return false;
+          +        }
+                   let ok = crate::shop::install(base, None);
+                   // Also catch a standalone copy loaded during installation.
+                   warn_if_loaded();
+          @@ -189,7 +208,7 @@ pub(super) fn install(base: usize) -> bool {
+               };
+               let Some((register, api)) = exports(&host) else {
+                   tracing::warn!("ViceHook: incomplete script API");
+          -        warn_if_loaded();
+          +        if !tequila { warn_if_loaded(); }
+                   return false;
+               };
+               let mut module = null_mut();
+          @@ -197,22 +216,22 @@ pub(super) fn install(base: usize) -> bool {
+               // Its script remains registered for the lifetime of this process.
+               if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                   script as *const () as *const u16, &mut module) } == 0 {
+          -        warn_if_loaded();
+          +        if !tequila { warn_if_loaded(); }
+                   return false;
+               }
+               if API.set(api).is_err() || !crate::shop::install(base, Some(player)) {
+          -        warn_if_loaded();
+          +        if !tequila { warn_if_loaded(); }
+                   return false;
+               }
+               if let Err(error) = monitor_start() {
+                   tracing::warn!("ViceHook: could not monitor script startup: {error}");
+          -        warn_if_loaded();
+          +        if !tequila { warn_if_loaded(); }
+                   return false;
+               }
+               // Keep our reference as long as the registered callback can call the
+               // host. No additional DLL is loaded and no second player hook is used.
+               std::mem::forget(host);
+          -    tracing::info!("ViceHook: requesting PandaMart script updates");
+          +    tracing::info!("ViceHook: requesting PandaMart script updates (VISE bridge: {tequila})");
+               // SAFETY: our module is pinned and both API and shop are initialized.
+               unsafe { register(module, script) };
+               true
+          diff --git a/apps/phonemod/src/world.rs b/apps/phonemod/src/world.rs
+          index 1f1486b..4f3e812 100644
+          --- a/apps/phonemod/src/world.rs
+          +++ b/apps/phonemod/src/world.rs
+          @@ -15,9 +15,263 @@ static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+           static STEADY: AtomicU32 = AtomicU32::new(0);
+           static CLOCK: AtomicU64 = AtomicU64::new(0);
+           
+          +#[cfg(windows)]
+          +mod property_input;
+          +
+          +// Darner does not import GameInputCreate. Read the same game menu
+          +// actions used by the user's VISE UI kit, through the already-resolved
+          +// IS_CONTROL_PRESSED native on the existing script tick. No new detours.
+          +#[cfg(windows)]
+          +mod darner_pad {
+          +    use super::{Addr, property_input::{self, Mode}};
+          +    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+          +    use std::time::{Duration, Instant};
+          +    use larp_hle::{input, settings::{menu, shop}};
+          +    use windows_sys::Win32::UI::{
+          +        Input::KeyboardAndMouse::GetAsyncKeyState,
+          +        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+          +    };
+          +
+          +    static ENABLED: AtomicBool = AtomicBool::new(false);
+          +    static TEQUILA_PROPERTIES: AtomicBool = AtomicBool::new(false);
+          +    const PRESSED: Addr = Addr(0x4bcf600); // existing modsig resolver key
+          +    const ACTIONS: [(u32, [u32; 3]); 9] = [
+          +        (menu::UP,        [0x911CB09E, 0x0DC15ADD, 0x6319DB71]),
+          +        (menu::DOWN,      [0x4403F97F, 0xB1DA5574, 0x05CA7C52]),
+          +        (menu::LEFT,      [0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4]),
+          +        (menu::RIGHT,     [0x65F9EC5B, 0x82A9B758, 0xDEB34313]),
+          +        (menu::CONFIRM,   [0x43DBF61F, 0x37933367, 0xC7B5340A]),
+          +        (menu::BACK,      [0x308588E6, 0x22A3B800, 0x156F7119]),
+          +        (menu::SHOP_KEY,  [0xD596CFB0, 0x771D6E13, 0x7C0162C0]),
+          +        (menu::PREV_PAGE, [0xCBD5B26E, 0xE624C062, 0xE885EF16]),
+          +        (menu::NEXT_PAGE, [0x110AD1D2, 0x91E9231C, 0x17BEC168]),
+          +    ];
+          +
+          +    struct State {
+          +        armed: bool,
+          +        previous: u32,
+          +        last: Option<Instant>,
+          +        since: Option<Instant>,
+          +        warned: bool,
+          +    }
+          +
+          +    static STATE: Mutex<State> = Mutex::new(State {
+          +        armed: false, previous: 0, last: None, since: None, warned: false,
+          +    });
+          +
+          +    pub fn enable() {
+          +        ENABLED.store(true, Ordering::Release);
+          +        crate::shopphonepage::enable_darner_isolation();
+          +    }
+          +
+          +    pub fn enable_tequila() {
+          +        TEQUILA_PROPERTIES.store(true, Ordering::Release);
+          +        enable();
+          +    }
+          +
+          +    #[derive(Default)]
+          +    struct Properties {
+          +        keys: property_input::State,
+          +        mode: Mode,
+          +        held: u32,
+          +    }
+          +
+          +    // Only the existing script callback uses this. Keep world input state
+          +    // independent of the phone's release/closing state and input timestamps.
+          +    static PROPERTIES: std::sync::LazyLock<Mutex<Properties>> =
+          +        std::sync::LazyLock::new(|| Mutex::new(Properties::default()));
+          +    static PROPERTY_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+          +
+          +    fn focused() -> bool {
+          +        // SAFETY: read-only window queries, with a valid pid output.
+          +        unsafe {
+          +            let window = GetForegroundWindow();
+          +            let mut owner = 0;
+          +            !window.is_null() && GetWindowThreadProcessId(window, &mut owner) != 0
+          +                && owner == std::process::id()
+          +        }
+          +    }
+          +
+          +    fn keyboard(vk: i32) -> bool {
+          +        // Only called with the game's window in the foreground and a
+          +        // property interaction selected. No hooks, remaps, or key injection.
+          +        unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+          +    }
+          +
+          +    fn control(at: usize, hashes: &[u32]) -> bool {
+          +        at != 0 && hashes.iter().any(|&hash| {
+          +            // SAFETY: existing resolver-verified IS_CONTROL_PRESSED on
+          +            // the same game script callback as the phone controls.
+          +            unsafe { crate::shop::call(at, &[0, u64::from(hash)])[0] as u32 != 0 }
+          +        })
+          +    }
+          +
+          +    fn property_mode() -> Mode {
+          +        if shop::screen() != shop::Screen::Away || shop::phone()
+          +            || !focused() || crate::shopclock::standing()
+          +        {
+          +            return Mode::Away;
+          +        }
+          +        if shop::chooser_on() && crate::shophome::waking_choice() {
+          +            Mode::Chooser
+          +        } else if crate::shophome::lying() {
+          +            Mode::Lying
+          +        } else if let Some(line) = crate::shopprompt::selected_property() {
+          +            if shop::door_takes_y() { Mode::Panel(line) } else { Mode::Native(line) }
+          +        } else {
+          +            Mode::Away
+          +        }
+          +    }
+          +
+          +    fn property_keys(image: usize, mode: &Mode) -> u32 {
+          +        let at = if crate::modaddr::resolving() { image + PRESSED } else { 0 };
+          +        let mut held = 0;
+          +        let relevant = match mode {
+          +            Mode::Away => return 0,
+          +            Mode::Native(_) | Mode::Panel(_) => menu::SHOP_KEY,
+          +            Mode::Chooser => menu::LEFT | menu::RIGHT | menu::CONFIRM | menu::BACK,
+          +            Mode::Lying => menu::BACK,
+          +        };
+          +        for (action, hashes) in ACTIONS {
+          +            if relevant & action == 0 { continue; }
+          +            // The prior reader queried only phone/script/frontend controls.
+          +            // Add the on-foot Classic actions from native_actions.rs, not
+          +            // guessed addresses: INPUT_ENTER, INPUT_SPRINT, INPUT_RELOAD.
+          +            let gameplay = match action {
+          +                menu::SHOP_KEY => control(at, &[0xCEFD9220]) || keyboard(0x46)
+          +                    || (matches!(mode, Mode::Panel(_)) && keyboard(0x79)), // F or F10
+          +                menu::CONFIRM => control(at, &[0x8FFC75D6]) || keyboard(0x0D), // Enter
+          +                menu::BACK => control(at, &[0xE30CD707]) || keyboard(0x08), // Backspace
+          +                menu::LEFT => keyboard(0x25),
+          +                menu::RIGHT => keyboard(0x27),
+          +                _ => false,
+          +            };
+          +            if gameplay || control(at, &hashes) {
+          +                held |= action;
+          +            }
+          +        }
+          +        held
+          +    }
+          +
+          +    fn properties(image: usize, phone: bool) {
+          +        if !TEQUILA_PROPERTIES.load(Ordering::Acquire) { return; }
+          +        let Ok(mut p) = PROPERTIES.try_lock() else { return };
+          +        let mode = if phone { Mode::Away } else { property_mode() };
+          +        // Do not overwrite the phone dispatcher's held states while active.
+          +        if mode == Mode::Away && p.mode == Mode::Away { return; }
+          +        let now = PROPERTY_START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+          +        let held = property_keys(image, &mode);
+          +        if mode != p.mode {
+          +            tracing::info!("TequilaProperty: mode {mode:?}");
+          +            p.mode = mode.clone();
+          +        }
+          +        if held != p.held {
+          +            tracing::info!("TequilaProperty: held {held:#x}");
+          +            p.held = held;
+          +        }
+          +        let event = p.keys.step(mode, held, now);
+          +        if event.fire || event.choice != 0 {
+          +            tracing::info!("TequilaProperty: dispatch hold={} choice={:#x}", event.fire, event.choice);
+          +        }
+          +        input::native_property_sample(event.held, event.choice, event.fire);
+          +    }
+          +
+          +    #[test]
+          +    fn property_action_bits_match_the_shop_menu() {
+          +        assert_eq!(property_input::Y, menu::SHOP_KEY);
+          +        assert_eq!(property_input::B, menu::BACK);
+          +        assert_eq!(property_input::CHOICE, menu::LEFT | menu::RIGHT | menu::CONFIRM | menu::BACK);
+          +    }
+          +
+          +    // Do not accept the Cross press used to launch the application
+          +    // (or any other held button) until every mapped button is released.
+          +    fn ready(armed: &mut bool, held: u32) -> bool {
+          +        if !*armed && held == 0 {
+          +            *armed = true;
+          +        }
+          +        *armed
+          +    }
+          +
+          +    pub fn tick(image: usize) {
+          +        if !ENABLED.load(Ordering::Acquire) {
+          +            return;
+          +        }
+          +        let Ok(mut state) = STATE.try_lock() else { return };
+          +        let phone = input::native_phone_active();
+          +        properties(image, phone);
+          +        if !phone {
+          +            state.armed = false;
+          +            state.previous = 0;
+          +            state.last = None;
+          +            return;
+          +        }
+          +        let now = Instant::now();
+          +        if state.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(15)) {
+          +            return;
+          +        }
+          +        state.last = Some(now);
+          +
+          +        // Refuse to call an unverified or missing handler.
+          +        let at = if crate::modaddr::resolving() { image + PRESSED } else { 0 };
+          +        if at == 0 {
+          +            if !state.warned {
+          +                tracing::warn!("DarnerPad: resolved IS_CONTROL_PRESSED unavailable");
+          +                state.warned = true;
+          +            }
+          +            return;
+          +        }
+          +
+          +        let mut held = 0;
+          +        for (action, hashes) in ACTIONS {
+          +            // SAFETY: this is the existing shop script tick; modsig has
+          +            // resolved the native handler. Parameters are (pad 0, action hash).
+          +            if hashes.into_iter().any(|hash| unsafe {
+          +                crate::shop::call(at, &[0, u64::from(hash)])[0] as u32 != 0
+          +            }) {
+          +                held |= action;
+          +            }
+          +        }
+          +        // Keep the stock phone's button event filter armed while this
+          +        // page is ours, including the release of a closing button.
+          +        crate::shopphonepage::darner_input_capture();
+          +        if !ready(&mut state.armed, held) {
+          +            return;
+          +        }
+          +        let stamp = state.since.get_or_insert(now).elapsed().as_micros() as u64;
+          +        if held != state.previous {
+          +            tracing::info!("DarnerPad: held {held:#x}");
+          +            state.previous = held;
+          +        }
+          +        input::native_phone_sample(held, stamp);
+          +    }
+          +
+          +    #[test]
+          +    fn opening_press_must_be_released() {
+          +        let mut armed = false;
+          +        assert!(!ready(&mut armed, menu::CONFIRM));
+          +        assert!(!ready(&mut armed, menu::DOWN));
+          +        assert!(ready(&mut armed, 0));
+          +        assert!(ready(&mut armed, menu::CONFIRM));
+          +        armed = false;
+          +        assert!(!ready(&mut armed, menu::BACK));
+          +    }
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn enable_darner_pad() {
+          +    darner_pad::enable();
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn enable_tequila_pad() {
+          +    darner_pad::enable_tequila();
+          +}
+          +
+           /// On the shop's hook (a script thread, inside a native call).
+           pub fn tick(image: usize, original: usize) {
+               if larp_gpu::frametimes::world_began_at().is_some() {
+          +        #[cfg(windows)]
+          +        darner_pad::tick(image);
+                   return;
+               }
+               static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+          diff --git a/apps/phonemod/src/world/property_input.rs b/apps/phonemod/src/world/property_input.rs
+          new file mode 100644
+          index 0000000..48444a2
+          --- /dev/null
+          +++ b/apps/phonemod/src/world/property_input.rs
+          @@ -0,0 +1,146 @@
+          +// Read-only Tequila property controls: no host input rewriting. The caller
+          +// observes real controls only while the current world interaction owns them.
+          +#[derive(Clone, Debug, Default, PartialEq, Eq)]
+          +pub(super) enum Mode {
+          +    #[default]
+          +    Away,
+          +    Native(String),
+          +    Panel(String),
+          +    Chooser,
+          +    Lying,
+          +}
+          +
+          +// Same action bits as settings::menu. The adapter checks them in a test.
+          +pub(super) const Y: u32 = 0x200;
+          +pub(super) const B: u32 = 0x20;
+          +pub(super) const CHOICE: u32 = 0x3c; // left + right + confirm + back
+          +const HOLD_MS: u64 = 600;
+          +const MAX_SAMPLE_GAP_MS: u64 = 250;
+          +
+          +#[derive(Debug, Default, PartialEq, Eq)]
+          +pub(super) struct Event {
+          +    pub held: u32,
+          +    pub choice: u32,
+          +    pub fire: bool,
+          +}
+          +
+          +#[derive(Default)]
+          +pub(super) struct State {
+          +    mode: Mode,
+          +    armed: bool,
+          +    previous: u32,
+          +    since: Option<u64>,
+          +    fired: bool,
+          +    last: Option<u64>,
+          +}
+          +
+          +impl State {
+          +    pub fn step(&mut self, mode: Mode, held: u32, now: u64) -> Event {
+          +        if mode != self.mode || self.last.is_some_and(|t| now.saturating_sub(t) > MAX_SAMPLE_GAP_MS) {
+          +            self.armed = false;
+          +            self.previous = 0;
+          +            self.since = None;
+          +            self.fired = false;
+          +        }
+          +        self.mode = mode;
+          +        self.last = Some(now);
+          +        if self.mode == Mode::Away {
+          +            self.armed = false;
+          +            return Event::default();
+          +        }
+          +
+          +        // Native prompt progress still belongs to the game, including the
+          +        // release check in shophud. Do not emit a second synthetic door event.
+          +        if matches!(&self.mode, Mode::Native(_)) {
+          +            return Event { held: held & Y, ..Event::default() };
+          +        }
+          +
+          +        let held = held & match &self.mode {
+          +            Mode::Panel(_) => Y,
+          +            Mode::Chooser => CHOICE,
+          +            Mode::Lying => B,
+          +            _ => 0,
+          +        };
+          +        if !self.armed {
+          +            self.armed = held == 0;
+          +            return Event::default();
+          +        }
+          +        let pressed = held & !self.previous;
+          +        self.previous = held;
+          +        match &self.mode {
+          +            Mode::Panel(_) => {
+          +                if held & Y == 0 {
+          +                    self.since = None;
+          +                    self.fired = false;
+          +                } else if pressed & Y != 0 {
+          +                    self.since = Some(now);
+          +                }
+          +                let fire = !self.fired && self.since.is_some_and(|t| now.saturating_sub(t) >= HOLD_MS);
+          +                self.fired |= fire;
+          +                Event { held, fire, choice: 0 }
+          +            }
+          +            Mode::Chooser => Event { choice: pressed, ..Event::default() },
+          +            Mode::Lying => Event { held, ..Event::default() },
+          +            _ => Event::default(),
+          +        }
+          +    }
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +
+          +    fn panel() -> Mode { Mode::Panel("Hold Y   Enter Delights Cabaret".into()) }
+          +    fn tick(s: &mut State, m: Mode, b: u32, t: u64) -> Event { s.step(m, b, t) }
+          +
+          +    #[test]
+          +    fn property_hold_fires_once_and_a_tap_never_fires() {
+          +        let mut s = State::default();
+          +        assert!(!tick(&mut s, panel(), 0, 0).fire);
+          +        assert!(!tick(&mut s, panel(), Y, 40).fire);
+          +        assert!(!tick(&mut s, panel(), 0, 100).fire);
+          +        assert!(!tick(&mut s, panel(), Y, 150).fire);
+          +        for t in (200..750).step_by(50) { assert!(!tick(&mut s, panel(), Y, t).fire); }
+          +        assert!(tick(&mut s, panel(), Y, 750).fire);
+          +        assert!(!tick(&mut s, panel(), Y, 800).fire);
+          +        assert!(!tick(&mut s, panel(), 0, 850).fire);
+          +    }
+          +
+          +    #[test]
+          +    fn native_prompt_does_not_duplicate_the_games_completed_hold() {
+          +        let mut s = State::default();
+          +        for t in (0..1000).step_by(50) {
+          +            assert_eq!(tick(&mut s, Mode::Native("bed".into()), Y, t), Event { held: Y, ..Event::default() });
+          +        }
+          +        assert!(!tick(&mut s, panel(), Y, 1000).fire);
+          +    }
+          +
+          +    #[test]
+          +    fn property_hold_cannot_transfer_to_an_exit_or_survive_a_stall() {
+          +        let mut s = State::default();
+          +        tick(&mut s, panel(), 0, 0);
+          +        tick(&mut s, panel(), Y, 50);
+          +        for t in (100..600).step_by(50) { tick(&mut s, panel(), Y, t); }
+          +        let exit = Mode::Panel("Hold Y   Leave".into());
+          +        for t in (600..1400).step_by(50) { assert!(!tick(&mut s, exit.clone(), Y, t).fire); }
+          +        tick(&mut s, panel(), 0, 1500);
+          +        tick(&mut s, panel(), Y, 1550);
+          +        assert!(!tick(&mut s, panel(), Y, 2300).fire);
+          +        assert_eq!(tick(&mut s, Mode::Away, Y, 2350), Event::default());
+          +    }
+          +
+          +    #[test]
+          +    fn sleep_chooser_arms_after_release_and_emits_only_new_presses() {
+          +        let mut s = State::default();
+          +        let a = 0x10;
+          +        let right = 8;
+          +        assert_eq!(tick(&mut s, Mode::Chooser, a, 0).choice, 0);
+          +        tick(&mut s, Mode::Chooser, 0, 50);
+          +        assert_eq!(tick(&mut s, Mode::Chooser, right, 100).choice, right);
+          +        assert_eq!(tick(&mut s, Mode::Chooser, right, 150).choice, 0);
+          +        tick(&mut s, Mode::Chooser, 0, 200);
+          +        assert_eq!(tick(&mut s, Mode::Chooser, a, 250).choice, a);
+          +        assert_eq!(tick(&mut s, Mode::Chooser, a, 300).choice, 0);
+          +        assert_eq!(tick(&mut s, Mode::Away, a, 350).choice, 0);
+          +    }
+          +}
+          diff --git a/crates/larp-hle/src/modules/xgamesave.rs b/crates/larp-hle/src/modules/xgamesave.rs
+          index 5c42894..2e07570 100644
+          --- a/crates/larp-hle/src/modules/xgamesave.rs
+          +++ b/crates/larp-hle/src/modules/xgamesave.rs
+          @@ -92,6 +92,8 @@ static LOADED: std::sync::Mutex<(u64, Option<SaveSeen>)> = std::sync::Mutex::new
+           static ON_WRITE: std::sync::OnceLock<fn(&SaveSeen)> = std::sync::OnceLock::new();
+           
+           /// How many loads (large reads) there were, and the last one.
+          +pub fn darner_observer() -> bool { false }
+          +
+           pub fn last_load() -> (u64, Option<SaveSeen>) {
+               LOADED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+           }
+          diff --git a/crates/phonemod-gpu/src/phonescreen.rs b/crates/phonemod-gpu/src/phonescreen.rs
+          index e468abe..ce21403 100644
+          --- a/crates/phonemod-gpu/src/phonescreen.rs
+          +++ b/crates/phonemod-gpu/src/phonescreen.rs
+          @@ -9,8 +9,10 @@ mod png;
+           mod text;
+           #[cfg(target_os = "linux")]
+           pub mod text;
+          +// The same renderer is used on Windows and Linux. Export draw for the shared contact-picture regression test.
+          +pub use page::draw;
+           #[cfg(target_os = "linux")]
+          -pub use page::{draw, region};
+          +pub use page::region;
+           #[cfg(target_os = "linux")]
+           pub use png::icon_rgba;
+           #[path = "phonescreen/pill.rs"]
+          diff --git a/crates/phonemod-hle/src/input.rs b/crates/phonemod-hle/src/input.rs
+          index 0680904..9f272ea 100644
+          --- a/crates/phonemod-hle/src/input.rs
+          +++ b/crates/phonemod-hle/src/input.rs
+          @@ -255,6 +255,33 @@ fn give(s: &mut GamepadState, stamp: u64, keys: u32) -> Share {
+               share
+           }
+           
+          +/// On the existing script tick, while our VISE-owned phone page is active.
+          +/// Read-only with respect to the game's pad: VISE owns the phone overlay.
+          +/// Unlike the GameInput hook, this cannot rewrite or synthesize title input.
+          +#[cfg(windows)]
+          +pub fn native_phone_active() -> bool {
+          +    crate::settings::shop::phone_page_open() && menu::phone_owns_keys()
+          +}
+          +
+          +#[cfg(windows)]
+          +pub fn native_phone_sample(held: u32, stamp: u64) {
+          +    if !native_phone_active() {
+          +        return;
+          +    }
+          +    READS.fetch_add(1, Ordering::Relaxed);
+          +    let share = menu::input(held, held != 0, stamp, [0.0, 0.0]);
+          +    if share != Share::All {
+          +        CHANGED.fetch_add(1, Ordering::Relaxed);
+          +    }
+          +}
+          +
+          +/// Input produced by the scoped Tequila property reader. No synthetic
+          +/// game input, phone events, overlay focus, or new hooks are installed.
+          +#[cfg(windows)]
+          +pub fn native_property_sample(held: u32, choice: u32, fire: bool) {
+          +    menu::native_property_sample(held, choice, fire);
+          +}
+          +
+           /// Pad reads seen and how many the menu changed.
+           pub fn counts() -> (u64, u64) {
+               (READS.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
+          diff --git a/crates/phonemod-hle/src/modules/xgamesave.rs b/crates/phonemod-hle/src/modules/xgamesave.rs
+          index 3d72646..8f462ad 100644
+          --- a/crates/phonemod-hle/src/modules/xgamesave.rs
+          +++ b/crates/phonemod-hle/src/modules/xgamesave.rs
+          @@ -41,6 +41,35 @@ const BIND_SECS: u64 = if cfg!(windows) { 600 } else { 0 };
+           static LOADED: Mutex<(u64, Option<SaveSeen>)> = Mutex::new((0, None));
+           static ON_WRITE: OnceLock<fn(&SaveSeen)> = OnceLock::new();
+           static MOD_DIR: OnceLock<PathBuf> = OnceLock::new();
+          +mod darner_observer;
+          +mod base_records;
+          +static DARNER_OBSERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+          +pub fn darner_observer() -> bool { DARNER_OBSERVER.load(Ordering::Acquire) }
+          +pub fn install_darner(mod_dir: PathBuf, vise_log: &std::path::Path) -> Result<(),String> {
+          +    DARNER_OBSERVER.store(true,Ordering::Release);
+          +    std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+          +    let _=MOD_DIR.set(mod_dir);
+          +    darner_observer::start(vise_log, None)
+          +}
+          +
+          +pub fn wait_tequila_vise(root: &std::path::Path) -> Result<(),String> {
+          +    darner_observer::wait_vise_save_hook(root)
+          +}
+          +
+          +pub fn install_tequila_base(mod_dir: PathBuf, root: &std::path::Path) -> Result<(),String> {
+          +    DARNER_OBSERVER.store(true,Ordering::Release);
+          +    std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+          +    let _=MOD_DIR.set(mod_dir);
+          +    darner_observer::start_base(root)
+          +}
+          +
+          +pub fn install_tequila(mod_dir: PathBuf, root: &std::path::Path) -> Result<(),String> {
+          +    DARNER_OBSERVER.store(true,Ordering::Release);
+          +    std::fs::create_dir_all(&mod_dir).map_err(|e|e.to_string())?;
+          +    let _=MOD_DIR.set(mod_dir);
+          +    darner_observer::start(&root.join("vise.log"), Some(root))
+          +}
+          +
+           
+           /// How many loads there were, and the last one.
+           pub fn last_load() -> (u64, Option<SaveSeen>) {
+          diff --git a/crates/phonemod-hle/src/modules/xgamesave/base_records.rs b/crates/phonemod-hle/src/modules/xgamesave/base_records.rs
+          new file mode 100644
+          index 0000000..fa5dd77
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/base_records.rs
+          @@ -0,0 +1,139 @@
+          +// Read-only observation of Tequila Base 0.8.2 committed version directories.
+          +// The base runner stages vN.new, writes and flushes blobs/count/manifest,
+          +// then atomically renames to vN. Never modify the game's files.
+          +use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}};
+          +
+          +pub type Snapshot = BTreeMap<String, (PathBuf, u64)>;
+          +fn slot(s: &str) -> bool {
+          +    s.strip_prefix("SARC").is_some_and(|n| n.len()==4 && n.bytes().all(|b| b.is_ascii_digit()))
+          +}
+          +fn plain(meta: &fs::Metadata) -> bool {
+          +    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return false; } }
+          +    !meta.is_symlink()
+          +}
+          +fn directories(root: &Path) -> io::Result<Vec<PathBuf>> {
+          +    let mut out = Vec::new();
+          +    for entry in fs::read_dir(root)? {
+          +        let entry=entry?;
+          +        let m=fs::symlink_metadata(entry.path())?;
+          +        if plain(&m) && m.is_dir() { out.push(entry.path()); }
+          +    }
+          +    Ok(out)
+          +}
+          +fn version(s: &str) -> Option<u64> {
+          +    let d=s.strip_prefix('v')?;
+          +    if d.starts_with('0') || d.is_empty() || !d.bytes().all(|c|c.is_ascii_digit()) { return None }
+          +    d.parse().ok()
+          +}
+          +fn expected_folder(s: &str) -> String {
+          +    let hash=s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h,b|(h^u64::from(b)).wrapping_mul(0x100_0000_01b3));
+          +    format!("{s}~{hash:016x}")
+          +}
+          +fn bounded_read(path: &Path, max: u64) -> Option<Vec<u8>> {
+          +    let m=fs::symlink_metadata(path).ok()?;
+          +    if !plain(&m) || !m.is_file() || m.len()>max {return None;}
+          +    fs::read(path).ok().filter(|b|b.len() as u64<=max)
+          +}
+          +fn fields(mut bytes: &[u8]) -> Option<Vec<&str>> {
+          +    let mut out=Vec::new();
+          +    while !bytes.is_empty() {
+          +        let n=u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+          +        bytes=bytes.get(4..)?;
+          +        out.push(std::str::from_utf8(bytes.get(..n)?).ok()?);
+          +        bytes=bytes.get(n..)?;
+          +        if out.len()>1026 {return None;}
+          +    }
+          +    Some(out)
+          +}
+          +fn complete(path: &Path, name: &str) -> bool {
+          +    let Some(manifest)=bounded_read(&path.join("manifest"), 256*1024) else {return false};
+          +    let Some(f)=fields(&manifest) else {return false};
+          +    if f.len()<3 || f[0]!=name {return false;}
+          +    let count=f.len()-2;
+          +    if bounded_read(&path.join("blobs"),4).as_deref()!=Some(&(count as u32).to_le_bytes()[..]) {return false;}
+          +    let mut total=0u64;
+          +    for i in 0..count {
+          +        let Ok(m)=fs::symlink_metadata(path.join(i.to_string())) else {return false};
+          +        if !plain(&m) || !m.is_file() {return false;}
+          +        total=total.saturating_add(m.len());
+          +    }
+          +    (65536..=256*1024*1024).contains(&total)
+          +}
+          +pub fn scan(saves: &Path) -> io::Result<Snapshot> {
+          +    let mut result=Snapshot::new();
+          +    let mut provider: Option<PathBuf>=None;
+          +    for user in directories(saves)? {
+          +        let id=user.file_name().and_then(|s|s.to_str()).unwrap_or("");
+          +        if id.len()!=16 || !id.bytes().all(|b|b.is_ascii_hexdigit()) {continue;}
+          +        for config in directories(&user)? {
+          +            for container in directories(&config)? {
+          +                let Some(folder)=container.file_name().and_then(|s|s.to_str()) else {continue};
+          +                let Some((name,_))=folder.split_once('~') else {continue};
+          +                if !slot(name) || !folder.eq_ignore_ascii_case(&expected_folder(name)) {continue;}
+          +                let mut best=0;
+          +                for dir in directories(&container)? {
+          +                    let Some(v)=dir.file_name().and_then(|s|s.to_str()).and_then(version) else {continue};
+          +                    if v>best && complete(&dir,name) {best=v;}
+          +                }
+          +                if best==0 {continue;}
+          +                if provider.as_ref().is_some_and(|p|p!=&config) {
+          +                    return Err(io::Error::other("multiple story-save providers; refusing ambiguous writes"));
+          +                }
+          +                provider=Some(config.clone());
+          +                result.insert(name.to_owned(),(container,best));
+          +            }
+          +        }
+          +    }
+          +    Ok(result)
+          +}
+          +pub fn advances(previous: &Snapshot, now: &Snapshot) -> Vec<String> {
+          +    now.iter().filter_map(|(name,(path,v))| match previous.get(name) {
+          +        Some((old,n)) if old==path && v>n => Some(name.clone()),
+          +        None if *v==1 && previous.values().next().is_some_and(|(old,_)|old.parent()==path.parent()) => Some(name.clone()),
+          +        _=>None,
+          +    }).collect()
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    fn staged(root:&Path, slot:&str, version:&str, complete:bool) -> PathBuf {
+          +        let dir=root.join("0000000000000001").join("default").join(expected_folder(slot)).join(version);
+          +        fs::create_dir_all(&dir).unwrap();
+          +        let mut manifest=Vec::new();
+          +        for s in [slot,"Story","blob"] {
+          +            manifest.extend_from_slice(&(s.len() as u32).to_le_bytes()); manifest.extend_from_slice(s.as_bytes());
+          +        }
+          +        fs::write(dir.join("manifest"),manifest).unwrap();
+          +        fs::write(dir.join("blobs"),1u32.to_le_bytes()).unwrap();
+          +        if complete {fs::write(dir.join("0"),vec![0;65536]).unwrap();}
+          +        dir
+          +    }
+          +    #[test] fn scans_only_completed_story_commits() {
+          +        let root=std::env::temp_dir().join(format!("vc-base-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+          +        staged(&root,"SARC0015","v4",true);
+          +        let old=scan(&root).unwrap();
+          +        assert_eq!(old["SARC0015"].1,4);
+          +        staged(&root,"SARC0015","v5.new",true);
+          +        staged(&root,"SARC0015","v6",false);
+          +        assert!(advances(&old,&scan(&root).unwrap()).is_empty());
+          +        staged(&root,"SARC0015","v7",true);
+          +        let now=scan(&root).unwrap();
+          +        assert_eq!(advances(&old,&now),vec!["SARC0015"]);
+          +        assert!(advances(&now,&now).is_empty());
+          +        staged(&root,"SARC0003","v1",true);
+          +        assert_eq!(advances(&now,&scan(&root).unwrap()),vec!["SARC0003"]);
+          +        fs::remove_dir_all(root).unwrap();
+          +    }
+          +    #[test] fn refuses_ambiguous_provider() {
+          +        let root=std::env::temp_dir().join(format!("vc-base-ambiguous-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+          +        let first=staged(&root,"SARC0015","v4",true);
+          +        let user=root.join("0000000000000001");
+          +        let other=user.join("other");
+          +        fs::create_dir_all(&other).unwrap();
+          +        fs::rename(first.parent().unwrap(),other.join(expected_folder("SARC0015"))).unwrap();
+          +        staged(&root,"SARC0015","v5",true);
+          +        assert!(scan(&root).is_err());
+          +        fs::remove_dir_all(root).unwrap();
+          +    }
+          +}
+          diff --git a/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          new file mode 100644
+          index 0000000..acf1ac7
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_events.rs
+          @@ -0,0 +1,142 @@
+          +fn slot(s: &str) -> Option<&str> {
+          +    let n=s.strip_prefix("SARC")?;
+          +    (n.len()==4 && n.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+          +}
+          +pub fn load_line(line: &str) -> Option<&str> {
+          +    let (_, rest)=line.split_once("save blob: ")?;
+          +    let (name, rest)=rest.split_once(" read by the title (")?;
+          +    if !rest.ends_with(", new generation") { return None; }
+          +    slot(name)
+          +}
+          +pub fn commit_line(line: &str) -> Option<&str> {
+          +    let (_, rest)=line.split_once(" INFO darner_pc::system::saves: saves: ")
+          +        .or_else(|| line.split_once(" INFO tequila_pc::system::saves: saves: "))?;
+          +    let (name, tail)=rest.split_once(": ")?;
+          +    if !tail.ends_with(": Ok(())") { return None; }
+          +    let (parts, tail)=tail.split_once(" parts, ")?;
+          +    let (bytes, tail)=tail.split_once(" bytes, after ")?;
+          +    let ms=tail.strip_suffix(" ms: Ok(())")?;
+          +    if parts.parse::<u32>().ok()? == 0 || bytes.parse::<u64>().ok()? < 65536 || ms.parse::<u64>().is_err() { return None; }
+          +    slot(name)
+          +}
+          +
+          +
+          +// Tequila's updated runner can place the live native log in the player's
+          +// data directory even when the UI is configured for Base. Keep the
+          +// existing installation paths and validate each candidate's session.
+          +pub fn tequila_log_dirs(root: &std::path::Path) -> [std::path::PathBuf; 5] {
+          +    [root.to_path_buf(), root.join("native"), root.join("logs"),
+          +     root.join("native").join("logs"), root.join("data").join("7952987A").join("logs")]
+          +}
+          +
+          +// Tequila truncates/rewrites a fixed native log file. A reused file can
+          +// retain its old creation time, so identify the session by its UTC log
+          +// header, not by file creation metadata. Seconds precision suffices;
+          +// process creation is compared with a one-second rounding allowance.
+          +pub fn tequila_header_seconds(line: &str) -> Option<u64> {
+          +    if !line.contains(" INFO tequila_pc::start: the game's PC version") {
+          +        return None;
+          +    }
+          +    let stamp = line.split_ascii_whitespace().next()?.strip_suffix('Z')?;
+          +    let (date, clock) = stamp.split_once('T')?;
+          +    let mut d = date.split('-');
+          +    let y = d.next()?.parse::<u64>().ok()?;
+          +    let m = d.next()?.parse::<usize>().ok()?;
+          +    let day = d.next()?.parse::<u64>().ok()?;
+          +    if d.next().is_some() || !(1970..=2100).contains(&y) || !(1..=12).contains(&m) {
+          +        return None;
+          +    }
+          +    fn leap(y: u64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+          +    let mut months = [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+          +    if leap(y) { months[1] = 29; }
+          +    if day == 0 || day > months[m-1] { return None; }
+          +    let mut t = clock.split(':');
+          +    let h = t.next()?.parse::<u64>().ok()?;
+          +    let minute = t.next()?.parse::<u64>().ok()?;
+          +    let sec = t.next()?;
+          +    if t.next().is_some() || h > 23 || minute > 59 { return None; }
+          +    let sec = if let Some((whole, fraction)) = sec.split_once('.') {
+          +        if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+          +            return None;
+          +        }
+          +        whole
+          +    } else { sec };
+          +    let sec = sec.parse::<u64>().ok()?;
+          +    if sec > 59 { return None; }
+          +    let days = (1970..y).map(|yr| if leap(yr) { 366u64 } else { 365u64 }).sum::<u64>()
+          +        + months[..m-1].iter().sum::<u64>() + day - 1;
+          +    Some(days * 86_400 + h * 3_600 + minute * 60 + sec)
+          +}
+          +
+          +// VISE 1.2.1 reports its hook result only after all save redirects are
+          +// installed (or rolled back). Ignore messages outside the latest bootstrap.
+          +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+          +pub enum ViseSaveHook { Waiting, Ready, Failed }
+          +pub fn vise_save_hook(log: &str) -> ViseSaveHook {
+          +    let mut active=false;
+          +    let mut result=ViseSaveHook::Waiting;
+          +    for line in log.lines() {
+          +        if line.starts_with("[INFO] vise_core bootstrap started;") {
+          +            active=true;
+          +            result=ViseSaveHook::Waiting;
+          +        } else if active {
+          +            if line == "[INFO] save blob: installed over the runner's save functions"
+          +                || (line.starts_with("[INFO] save blob: installed via title QueryApiImpl at +0x")
+          +                    && line.ends_with("(story saves carry the scripts' blobs)")) {
+          +                result=ViseSaveHook::Ready;
+          +            } else if line.starts_with("[WARN] save blob: not installed over the runner's save functions:") {
+          +                result=ViseSaveHook::Failed;
+          +            }
+          +        }
+          +    }
+          +    result
+          +}
+          +
+          +#[cfg(test)]
+          +mod tests {
+          +    use super::*;
+          +    #[test] fn waits_for_current_vise_save_hook() {
+          +        use ViseSaveHook::*;
+          +        let start="[INFO] vise_core bootstrap started; version=1.2.1; root=test\n";
+          +        let ready="[INFO] save blob: installed over the runner's save functions\n";
+          +        let failed="[WARN] save blob: not installed over the runner's save functions: a title save function could not be changed\n";
+          +        assert_eq!(vise_save_hook(ready),Waiting);
+          +        assert_eq!(vise_save_hook(start),Waiting);
+          +        assert_eq!(vise_save_hook(&format!("{start}{ready}")),Ready);
+          +        assert_eq!(vise_save_hook(&format!("{start}{ready}{start}")),Waiting);
+          +        assert_eq!(vise_save_hook(&format!("{start}{failed}")),Failed);
+          +        assert_eq!(vise_save_hook(&format!("{start}{failed}{start}{ready}")),Ready);
+          +        assert_eq!(vise_save_hook(&format!("{start}[INFO] save blob: installed via title QueryApiImpl at +0x1234 (story saves carry the scripts' blobs)")),Ready);
+          +    }
+          +    #[test] fn finds_updated_tequila_player_log_location() {
+          +        use std::path::Path;
+          +        let root=Path::new("tequila-n");
+          +        let dirs=tequila_log_dirs(root);
+          +        assert_eq!(dirs[0],root);
+          +        assert_eq!(dirs[1],root.join("native"));
+          +        assert_eq!(dirs[2],root.join("logs"));
+          +        assert_eq!(dirs[3],root.join("native").join("logs"));
+          +        assert_eq!(dirs[4],root.join("data").join("7952987A").join("logs"));
+          +        assert!(tequila_header_seconds("2026-12-30T03:40:08.675056Z  INFO tequila_pc::start: the game's PC version, build dc9231d5cbbd-20261229012030").is_some());
+          +        assert_eq!(commit_line("2026-12-30T03:41:31.245279Z  INFO tequila_pc::system::saves: saves: SARC0015: 3 parts, 618953 bytes, after 25 ms: Ok(())"),Some("SARC0015"));
+          +    }
+          +    #[test] fn identifies_tequila_session_by_utc_header() {
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::start: the game's PC version, build demo"),Some(1798439376));
+          +        assert_eq!(tequila_header_seconds("2024-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),Some(1709164800));
+          +        assert_eq!(tequila_header_seconds("2026-02-29T00:00:00Z INFO tequila_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO darner_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.abcZ  INFO tequila_pc::start: the game's PC version"),None);
+          +        assert_eq!(tequila_header_seconds("2026-12-28T06:29:36.072898Z  INFO tequila_pc::system::saves: saves: 7 slots"),None);
+          +    }
+          +    #[test] fn recognizes_only_real_story_success() {
+          +        assert_eq!(commit_line("2026-12-28T03:16:17.433441Z  INFO darner_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Ok(())"),Some("SARC0003"));
+          +        assert_eq!(commit_line("2026-12-28T03:15:53.497477Z  INFO darner_pc::system::saves: saves: Player: 2 parts, 2308 bytes, after 19 ms: Ok(())"),None);
+          +        assert_eq!(commit_line(" INFO darner_pc::system::saves: saves: SARC0015: 3 parts, 616665 bytes, after 22 ms: Err(failed)"),None);
+          +        // Tequila v0.8.2 upstream saves.rs emits the same structured success event.
+          +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Ok(())"),Some("SARC0003"));
+          +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: SARC0003: 3 parts, 616665 bytes, after 22 ms: Err(failed)"),None);
+          +        assert_eq!(commit_line(" INFO tequila_pc::system::saves: saves: 7 slots, 3041401 bytes, in C:\\saves"),None);
+          +        assert_eq!(load_line("[INFO] save blob: SARC0015 read by the title (read_async, caller +0x6CBC81D6E): 0 of ours, new generation"),Some("SARC0015"));
+          +        assert_eq!(load_line("[INFO] save blob: SARC0015 read by the title (read_async, caller +0x6CBC81D6E): 0 of ours, same load"),None);
+          +    }
+          +}
+          diff --git a/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          new file mode 100644
+          index 0000000..a75ea7c
+          --- /dev/null
+          +++ b/crates/phonemod-hle/src/modules/xgamesave/darner_observer.rs
+          @@ -0,0 +1,269 @@
+          +// Darner 2026.12.25.01 + VISE 1.1.0: the runner bypasses the console
+          +// object vtable. Observe its explicit successful commit messages instead.
+          +// No game-save writes, hook replacements, or guessed native addresses.
+          +use super::{names, seen, LOADED, MOD_DIR, ON_WRITE};
+          +use std::fs::{self, File};
+          +use std::io::{self, Read, Seek, SeekFrom};
+          +use std::path::{Path, PathBuf};
+          +use std::time::{Duration, SystemTime};
+          +
+          +#[path = "darner_events.rs"]
+          +mod events;
+          +use events::{load_line, commit_line, tequila_header_seconds};
+          +
+          +#[cfg(windows)]
+          +fn process_created() -> Option<SystemTime> {
+          +    use windows_sys::Win32::Foundation::FILETIME;
+          +    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+          +    let zero=FILETIME { dwLowDateTime:0, dwHighDateTime:0 };
+          +    let (mut created,mut exited,mut kernel,mut user)=(zero,zero,zero,zero);
+          +    // SAFETY: this process and four initialized output cells.
+          +    if unsafe { GetProcessTimes(GetCurrentProcess(),&mut created,&mut exited,&mut kernel,&mut user) } == 0 { return None; }
+          +    let ticks=(u64::from(created.dwHighDateTime)<<32)|u64::from(created.dwLowDateTime);
+          +    let since_epoch=ticks.checked_sub(116_444_736_000_000_000)?;
+          +    std::time::UNIX_EPOCH.checked_add(Duration::from_nanos(since_epoch.checked_mul(100)?))
+          +}
+          +#[cfg(not(windows))]
+          +fn process_created() -> Option<SystemTime> { None }
+          +
+          +fn tequila_session(path: &Path, process: SystemTime) -> Option<SystemTime> {
+          +    let mut file=File::open(path).ok()?;
+          +    let mut buf=[0u8;4096];
+          +    let n=file.read(&mut buf).ok()?;
+          +    let header=String::from_utf8_lossy(&buf[..n]);
+          +    let sec=header.lines().find_map(tequila_header_seconds)?;
+          +    let stamp=std::time::UNIX_EPOCH.checked_add(Duration::from_secs(sec))?;
+          +    // Startup headers cannot predate this process; the timestamp was
+          +    // rounded down to whole seconds. A future header is also rejected.
+          +    if process.duration_since(stamp).is_ok_and(|d|d>Duration::from_secs(1))
+          +        || stamp.duration_since(SystemTime::now()).is_ok_and(|d|d>Duration::from_secs(1)) { return None; }
+          +    Some(stamp)
+          +}
+          +
+          +fn newest_native(root: &Path, tequila: bool, process: Option<SystemTime>) -> io::Result<(PathBuf,SystemTime)> {
+          +    let mut candidates=Vec::new();
+          +    for entry in fs::read_dir(root)? {
+          +        let Ok(entry)=entry else { continue };
+          +        let name=entry.file_name();
+          +        let name=name.to_string_lossy();
+          +        let matching = if tequila {
+          +            name == "tequila-native.log" || (name.starts_with("tequila-play-") && name.ends_with("-native.log"))
+          +        } else { name.starts_with("darner-play-") && name.ends_with("-native.log") };
+          +        if !matching { continue; }
+          +        let Ok(meta)=entry.metadata() else { continue };
+          +        if !meta.is_file() { continue; }
+          +        let Ok(created)=meta.created().or_else(|_|meta.modified()) else { continue };
+          +        if tequila {
+          +            if let Some(stamp)=process.and_then(|p|tequila_session(&entry.path(),p)) {candidates.push((entry.path(),stamp));}
+          +        } else if created.elapsed().is_ok_and(|age| age < Duration::from_secs(180)) {
+          +            candidates.push((entry.path(),created));
+          +        }
+          +    }
+          +    candidates.sort_by_key(|(_,t)| *t);
+          +    candidates.pop().ok_or_else(||io::Error::other("no fresh native play log"))
+          +}
+          +
+          +struct Tail {
+          +    file: File,
+          +    pos: u64,
+          +    partial: Vec<u8>,
+          +}
+          +impl Tail {
+          +    fn new(mut file: File, skip_existing: bool) -> io::Result<Self> {
+          +        let pos=file.seek(if skip_existing { SeekFrom::End(0) } else { SeekFrom::Start(0) })?;
+          +        Ok(Self{file,pos,partial:Vec::new()})
+          +    }
+          +    fn poll(&mut self, mut line: impl FnMut(&str)) -> io::Result<()> {
+          +        if self.file.metadata()?.len()<self.pos { return Err(io::Error::other("log was truncated")); }
+          +        let mut buf=[0u8; 16384];
+          +        for _ in 0..32 {
+          +            let n=self.file.read(&mut buf)?;
+          +            if n==0 { break; }
+          +            self.pos+=n as u64;
+          +            self.partial.extend_from_slice(&buf[..n]);
+          +            let mut start=0;
+          +            for i in 0..self.partial.len() {
+          +                if self.partial[i]==b'\n' {
+          +                    let s=String::from_utf8_lossy(&self.partial[start..i]);
+          +                    line(s.trim_end_matches('\r'));
+          +                    start=i+1;
+          +                }
+          +            }
+          +            self.partial.drain(..start);
+          +            if self.partial.len()>262144 {return Err(io::Error::other("unexpectedly long log line"));}
+          +        }
+          +        Ok(())
+          +    }
+          +}
+          +
+          +pub(super) fn start(vise_log: &Path, tequila: Option<&Path>) -> Result<(),String> {
+          +    let (path,started)=if let Some(root)=tequila {
+          +        // Only fresh, known native-log names below this installation.
+          +        let process=process_created().ok_or("could not verify native process creation")?;
+          +        events::tequila_log_dirs(root)
+          +            .iter().filter_map(|dir|newest_native(dir,true,Some(process)).ok()).max_by_key(|(_,t)|*t)
+          +            .ok_or("no fresh Tequila native log; save persistence refused")?
+          +    } else {
+          +        let root=std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?;
+          +        newest_native(&PathBuf::from(root).join("darner").join("logs"),false,None).map_err(|e|e.to_string())?
+          +    };
+          +    let mut file=File::open(&path).map_err(|e|e.to_string())?;
+          +    let mut head=[0u8;4096];
+          +    let size=file.read(&mut head).map_err(|e|e.to_string())?;
+          +    let header=String::from_utf8_lossy(&head[..size]);
+          +    let expected = if tequila.is_some() { "tequila_pc::start: the game's PC version" } else { "darner_pc::start: the game's PC version" };
+          +    if !header.contains(expected) { return Err("native log header not recognized".into()); }
+          +    let vf=File::open(vise_log).map_err(|e|format!("VISE log: {e}"))?;
+          +    let modified=vf.metadata().and_then(|m|m.modified()).map_err(|e|e.to_string())?;
+          +    if started.duration_since(modified).is_ok_and(|d|d>Duration::from_secs(10)) {
+          +        return Err("VISE log older than current native session".into());
+          +    }
+          +    let mut commits=Tail::new(file,true).map_err(|e|e.to_string())?;
+          +    let mut loads=Tail::new(vf,false).map_err(|e|e.to_string())?;
+          +    tracing::info!("NativeSave: observing current native log {} and {}",path.display(),vise_log.display());
+          +    std::thread::Builder::new().name("native-save-observer".into()).spawn(move ||{
+          +        let mut bootstrap=false;
+          +        loop {
+          +            let load_result=loads.poll(|line|{
+          +                if line.contains("vise_core bootstrap started;") { bootstrap=true; }
+          +                if !bootstrap {return;}
+          +                if let Some(name)=load_line(line) {
+          +                    let version=names().as_ref().and_then(|n|n.versions.get(name).copied()).unwrap_or(0);
+          +                    let mut loaded=LOADED.lock().unwrap_or_else(|e|e.into_inner());
+          +                    loaded.0=loaded.0.saturating_add(1);
+          +                    loaded.1=Some(seen(name,version));
+          +                    tracing::info!("NativeSave: current story load {name}");
+          +                }
+          +            });
+          +            if let Err(e)=load_result { tracing::warn!("NativeSave: stopped reading VISE log: {e}"); return; }
+          +            let commit_result=commits.poll(|line|{
+          +                let Some(name)=commit_line(line) else {return};
+          +                let Some(callback)=ON_WRITE.get() else {return};
+          +                if LOADED.lock().unwrap_or_else(|e|e.into_inner()).1.is_none() {
+          +                    tracing::warn!("NativeSave: commit {name} ignored; no verified loaded slot");
+          +                    return;
+          +                }
+          +                let version={
+          +                    let mut g=names();
+          +                    let Some(n)=g.as_mut() else {return};
+          +                    let v=n.versions.entry(name.to_owned()).or_insert(0);
+          +                    *v=v.saturating_add(1);
+          +                    let version=*v;
+          +                    let text:String=n.versions.iter().map(|(k,v)|format!("{k} {v}\n")).collect();
+          +                    if let Some(dir)=MOD_DIR.get() {
+          +                        if let Err(e)=fs::write(dir.join("versions.txt"),text) {
+          +                            tracing::warn!("NativeSave: version log not written: {e}");
+          +                            return;
+          +                        }
+          +                    }
+          +                    version
+          +                };
+          +                tracing::info!("NativeSave: confirmed native commit {name}, version {version}");
+          +                callback(&seen(name,version));
+          +            });
+          +            if let Err(e)=commit_result {tracing::warn!("NativeSave: stopped reading native log: {e}");return;}
+          +            std::thread::sleep(Duration::from_millis(250));
+          +        }
+          +    }).map_err(|e|e.to_string())?;
+          +    Ok(())
+          +}
+          +
+          +
+          +// Base's atomic version-directory commit is independent of VISE's own
+          +// native hooks. Only the loaded story slot and completed filesystem
+          +// revisions are observed. A failed/ambiguous read never creates a commit.
+          +pub(super) fn start_base(root: &Path) -> Result<(),String> {
+          +    let process=process_created().ok_or("could not verify Base process creation")?;
+          +    let vise_log=root.join("vise.log");
+          +    let vf=File::open(&vise_log).map_err(|e|format!("VISE log: {e}"))?;
+          +    let modified=vf.metadata().and_then(|m|m.modified()).map_err(|e|e.to_string())?;
+          +    if process.duration_since(modified).is_ok_and(|d|d>Duration::from_secs(10)) {
+          +        return Err("VISE log older than current Base session".into());
+          +    }
+          +    let data=std::env::var_os("LARP_DATA_DIR").filter(|s|!s.is_empty()).map(PathBuf::from).unwrap_or_else(||root.join("data"));
+          +    let saves=data.join("7952987A").join("saves");
+          +    let mut previous=super::base_records::scan(&saves).map_err(|e|format!("Base save directory {}: {e}",saves.display()))?;
+          +    if previous.is_empty() {return Err(format!("no validated Base story saves under {}",saves.display()));}
+          +    let mut loads=Tail::new(vf,false).map_err(|e|e.to_string())?;
+          +    tracing::info!("BaseSave: observing {} ({} existing story slots) and {}",saves.display(),previous.len(),vise_log.display());
+          +    std::thread::Builder::new().name("base-save-observer".into()).spawn(move ||{
+          +        let mut bootstrap=false;
+          +        loop {
+          +            if let Err(e)=loads.poll(|line|{
+          +                if line.contains("vise_core bootstrap started;") {bootstrap=true;}
+          +                if !bootstrap {return;}
+          +                if let Some(name)=load_line(line) {
+          +                    let version=names().as_ref().and_then(|n|n.versions.get(name).copied()).unwrap_or(0);
+          +                    let mut loaded=LOADED.lock().unwrap_or_else(|e|e.into_inner());
+          +                    loaded.0=loaded.0.saturating_add(1);
+          +                    loaded.1=Some(seen(name,version));
+          +                    tracing::info!("BaseSave: current story load {name}");
+          +                }
+          +            }) {tracing::warn!("BaseSave: stopped reading VISE log: {e}");return;}
+          +            if let Ok(now)=super::base_records::scan(&saves) {
+          +                for name in super::base_records::advances(&previous,&now) {
+          +                    let Some(callback)=ON_WRITE.get() else {continue};
+          +                    if LOADED.lock().unwrap_or_else(|e|e.into_inner()).1.is_none() {continue;}
+          +                    let version={
+          +                        let mut g=names();
+          +                        let Some(n)=g.as_mut() else {continue};
+          +                        let v=n.versions.entry(name.clone()).or_insert(0);
+          +                        *v=v.saturating_add(1);
+          +                        let version=*v;
+          +                        let text:String=n.versions.iter().map(|(k,v)|format!("{k} {v}\n")).collect();
+          +                        if let Some(dir)=MOD_DIR.get() {
+          +                            if let Err(e)=fs::write(dir.join("versions.txt"),text) {
+          +                                tracing::warn!("BaseSave: version log not written: {e}");
+          +                                continue;
+          +                            }
+          +                        }
+          +                        version
+          +                    };
+          +                    tracing::info!("BaseSave: confirmed committed story revision {name}, version {version}");
+          +                    callback(&seen(&name,version));
+          +                }
+          +                // Keep old observations when a file is temporarily locked
+          +                // or a version is incomplete; never count a reappearance.
+          +                for (name,(path,v)) in now {
+          +                    let replace=previous.get(&name).is_none_or(|(old,n)|old==&path && v>*n);
+          +                    if replace {previous.insert(name,(path,v));}
+          +                }
+          +            }
+          +            std::thread::sleep(Duration::from_millis(250));
+          +        }
+          +    }).map_err(|e|e.to_string())?;
+          +    Ok(())
+          +}
+          +
+          +// The VISE save-hook worker uses a multi-site transaction that can fail
+          +// while another DLL is patching title code. Wait until its success line
+          +// for this process BEFORE initializing any VC Network hooks.
+          +pub(super) fn wait_vise_save_hook(root: &Path) -> Result<(),String> {
+          +    use events::{ViseSaveHook, vise_save_hook};
+          +    let process=process_created().ok_or("could not verify process creation for VISE")?;
+          +    let path=root.join("vise.log");
+          +    let wait=std::time::Instant::now();
+          +    tracing::info!("Tequila: waiting for VISE save hook before installing VC Network hooks");
+          +    loop {
+          +        if let Ok(meta)=fs::metadata(&path) {
+          +            if meta.is_file() && meta.len()<=8*1024*1024
+          +                && meta.modified().is_ok_and(|m|!process.duration_since(m).is_ok_and(|d|d>Duration::from_secs(2)))
+          +            {
+          +                if let Ok(log)=fs::read_to_string(&path) {
+          +                    match vise_save_hook(&log) {
+          +                        ViseSaveHook::Ready => {
+          +                            tracing::info!("Tequila: VISE save hook ready; VC Network can initialize");
+          +                            return Ok(());
+          +                        }
+          +                        ViseSaveHook::Failed => return Err("VISE reported a failed save hook before VC Network installed any game hooks".into()),
+          +                        ViseSaveHook::Waiting => {}
+          +                    }
+          +                }
+          +            }
+          +        }
+          +        if wait.elapsed()>Duration::from_secs(600) {
+          +            return Err("VISE did not report a successful save hook within 10 minutes".into());
+          +        }
+          +        std::thread::sleep(Duration::from_millis(100));
+          +    }
+          +}
+          diff --git a/crates/phonemod-hle/src/settings/menu.rs b/crates/phonemod-hle/src/settings/menu.rs
+          index 544af04..af87213 100644
+          --- a/crates/phonemod-hle/src/settings/menu.rs
+          +++ b/crates/phonemod-hle/src/settings/menu.rs
+          @@ -472,6 +472,20 @@ fn dispatch(m: &mut Menu, held: u32, anything: bool) -> Share {
+               Share::Nothing
+           }
+           
+          +/// Tequila property input never calls the phone/menu dispatcher: it only
+          +/// publishes the controls used by these two existing world interaction paths.
+          +#[cfg(windows)]
+          +pub(crate) fn native_property_sample(held: u32, choice: u32, fire: bool) {
+          +    shop::note_y(held & SHOP_KEY != 0);
+          +    shop::note_b(held & BACK != 0);
+          +    if shop::chooser_on() {
+          +        shop::note_chooser(choice & (LEFT | RIGHT | CONFIRM | BACK));
+          +    }
+          +    if fire && shop::door_takes_y() && !shop::chooser_on() {
+          +        shop::press_door();
+          +    }
+          +}
+          +
+           // Back wins over a simultaneous confirmation, even on a pending purchase.
+           fn wants_close(at: usize, act: u32) -> bool {
+               act & BACK != 0 || (at == CLOSE && act & CONFIRM != 0)
+          diff --git a/crates/phonemod-loader/src/lib.rs b/crates/phonemod-loader/src/lib.rs
+          index 9fe51df..b5ac991 100644
+          --- a/crates/phonemod-loader/src/lib.rs
+          +++ b/crates/phonemod-loader/src/lib.rs
+          @@ -204,12 +204,38 @@ unsafe fn jumps_to(target: usize) -> Option<usize> {
+           /// # Safety
+           /// `target` is the start of a function of the mapped title, readable for
+           /// 1 KB; `hook` has its signature.
+          +#[cfg(windows)]
+          +static PROTECT_EXISTING_HOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+          +
+          +#[cfg(windows)]
+          +pub fn protect_existing_hooks() {
+          +    PROTECT_EXISTING_HOOKS.store(true, Ordering::Release);
+          +}
+          +
+          +// Recognize common pre-existing x64 detour entry stubs without following
+          +// another mod's jump destination. Only Tequila's opt-in strict mode uses this.
+          +#[cfg(any(windows, test))]
+          +fn externally_detoured_prefix(b: &[u8]) -> bool {
+          +    matches!(b.first(), Some(0xe9 | 0xeb))
+          +        || b.starts_with(&[0xff, 0x25])
+          +        || b.starts_with(&[0x48, 0xff, 0x25])
+          +        || (b.starts_with(&[0x48, 0xb8]) && b.get(10..12) == Some(&[0xff, 0xe0]))
+          +        || (b.starts_with(&[0x49, 0xbb]) && b.get(10..13) == Some(&[0x41, 0xff, 0xe3]))
+          +}
+          +
+           #[cfg(windows)]
+           pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &AtomicUsize) -> Result<(), DetourError> {
+               // Behind someone else's detour: ours goes first and calls theirs, which
+               // calls the function. Only the jump's five bytes are written.
+               // SAFETY: by contract.
+          -    let theirs = unsafe { jumps_to(target) };
+          +    let strict = PROTECT_EXISTING_HOOKS.load(Ordering::Acquire);
+          +    // Snapshot the entry before decoding. A concurrent detour must not
+          +    // become the new expected bytes for our final write.
+          +    let before = strict.then(|| unsafe { std::slice::from_raw_parts(target as *const u8, 32) }.to_vec());
+          +    if before.as_deref().is_some_and(externally_detoured_prefix) {
+          +        return Err(DetourError::Refused(target));
+          +    }
+          +    let theirs = if strict { None } else { unsafe { jumps_to(target) } };
+               let len = match theirs {
+                   Some(_) => 5,
+                   // SAFETY: by contract.
+          @@ -222,8 +248,15 @@ pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &At
+               code[6..14].copy_from_slice(&(hook as u64).to_le_bytes());
+               let tramp = 16;
+               // SAFETY: by contract `len` bytes at `target` are readable.
+          -    let displaced = unsafe { std::slice::from_raw_parts(target as *const u8, len) };
+          -    code[tramp..tramp + len].copy_from_slice(displaced);
+          +    let displaced = unsafe { std::slice::from_raw_parts(target as *const u8, len) }.to_vec();
+          +    // Strict mode also refuses a jump placed during the initial scan.
+          +    if before.as_deref().is_some_and(|entry| {
+          +        entry.get(..len) != Some(displaced.as_slice())
+          +            || unsafe { std::slice::from_raw_parts(target as *const u8, entry.len()) } != entry
+          +    }) {
+          +        return Err(DetourError::Refused(target));
+          +    }
+          +    code[tramp..tramp + len].copy_from_slice(&displaced);
+               let back = tramp + len;
+               code[back..back + 6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+               code[back + 6..back + 14].copy_from_slice(&((target + len) as u64).to_le_bytes());
+          @@ -235,7 +268,9 @@ pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &At
+               jump[0] = 0xe9;
+               jump[1..5].copy_from_slice(&rel.to_le_bytes());
+               // SAFETY: by contract `target` is title code; written with the other threads stopped.
+          -    unsafe { write_stopped(target, &jump, None) }
+          +    let result = unsafe { write_stopped(target, &jump, before.as_deref()) };
+          +    if result.is_err() && strict { original.store(0, Ordering::Release); }
+          +    result
+           }
+           
+           /// As on Windows; the host writes the jump and keeps the trampoline.
+          @@ -410,6 +445,18 @@ mod tests {
+                   f(a, b) + 1000
+               }
+           
+          +    #[test]
+          +    fn strict_hook_guard_refuses_existing_detour_prefixes() {
+          +        assert!(externally_detoured_prefix(&[0xe9, 0, 0, 0, 0]));
+          +        assert!(externally_detoured_prefix(&[0xeb, 0x10]));
+          +        assert!(externally_detoured_prefix(&[0xff, 0x25, 0, 0, 0, 0]));
+          +        assert!(externally_detoured_prefix(&[0x48, 0xff, 0x25, 0, 0, 0, 0]));
+          +        assert!(externally_detoured_prefix(&[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xe0]));
+          +        assert!(externally_detoured_prefix(&[0x49, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 0x41, 0xff, 0xe3]));
+          +        assert!(!externally_detoured_prefix(&[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30]));
+          +        assert!(!externally_detoured_prefix(&[0x48, 0xb8]));
+          +    }
+          +
+               #[test]
+               fn decode_refuses_a_jump_first() {
+                   // jmp rel8; nop...
+          PATCH_EOF
+          git apply --check --ignore-whitespace TequilaCompatibility.patch
+          git apply --index --ignore-whitespace TequilaCompatibility.patch
+      - name: Install Windows GNU toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - name: Install Rust version required by VC Network
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --component rust-src --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Darner and Tequila save event parser
+        shell: pwsh
+        run: |
+          rustc +1.98.1 --edition 2024 --test crates/phonemod-hle/src/modules/xgamesave/darner_events.rs -o darner-events-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\darner-events-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test Base story save revision observer
+        shell: pwsh
+        run: |
+          rustc +1.98.1 --edition 2024 --test crates/phonemod-hle/src/modules/xgamesave/base_records.rs -o base-records-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\base-records-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test controller release and phone event ownership
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 test --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod --lib opening_press_must_be_released
+          cargo +1.98.1 test --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod --lib darner_phone_filter_only_consumes_button_events_while_owned_or_releasing
+      - name: Test the scoped property input state machine
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 test --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod --lib property_input::tests
+          cargo +1.98.1 test --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod --lib property_action_bits_match_the_shop_menu
+      - name: Test strict existing-hook guard
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 test --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod-loader --lib strict_hook_guard_refuses_existing_detour_prefixes
+      - name: Build replacement DLL
+        shell: msys2 {0}
+        env:
+          RUSTC_BOOTSTRAP: '1'
+        run: |
+          set -euo pipefail
+          cargo +1.98.1 build --release --locked -Zbuild-std=std,panic_unwind --target x86_64-pc-windows-gnu -p phonemod
+          mkdir -p tequila-output
+          cp target/x86_64-pc-windows-gnu/release/phonemod.dll tequila-output/phonemod-v8.dll
+          (cd tequila-output && sha256sum phonemod-v8.dll > SHA256SUMS.txt)
+      - name: Upload replacement DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCNetwork-1.9.0-Tequila-v8
+          path: tequila-output/
+          if-no-files-found: error
