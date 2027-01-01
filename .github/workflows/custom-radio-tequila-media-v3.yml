@@ -1,0 +1,630 @@
+name: Custom Radio Tequila media compatibility build V3
+
+on:
+  push:
+    paths:
+      - ".github/workflows/custom-radio-tequila-media-v3.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: custom-radio
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kunaiss/GTA-6-Custom-Radio-Station
+          ref: 8bc87c065b8b2353b52517d332cf626a6b3f5fb2
+          path: custom-radio
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          ref: bfa75e3b29f73e7f7b43ed05271ce52b6970d03d
+          path: vise-sdk-src
+          persist-credentials: false
+      - name: Apply TequilaMedia patch
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git checkout-index --all --force
+          cat > TequilaMedia.patch <<'PATCH_EOF'
+          diff --git a/src/media_session_policy.hpp b/src/media_session_policy.hpp
+          new file mode 100644
+          index 0000000..65a98b0
+          --- /dev/null
+          +++ b/src/media_session_policy.hpp
+          @@ -0,0 +1,24 @@
+          +// TequilaMedia V2: select desktop before inspecting browser metadata.
+          +// GPL-3.0, same license as Custom Radio.
+          +#pragma once
+          +#include <string_view>
+          +#include <vector>
+          +
+          +namespace fm {
+          +template<class Session, class Range, class App, class Browser, class Album>
+          +Session choose_media_session(const Range& sessions, std::string_view player,
+          +                             App is_app, Browser is_browser, Album has_album, Session empty = Session{})
+          +{
+          +    // App-only MUST NOT ask any browser for asynchronous metadata.
+          +    // Auto also prefers a real desktop session, irrespective of enumeration order.
+          +    if (player != "browser") {
+          +        for (const auto& s : sessions) if (is_app(s)) return s;
+          +        if (player == "app") return empty;
+          +    }
+          +    for (const auto& s : sessions) {
+          +        if (!is_browser(s)) continue;
+          +        if (player == "browser" || has_album(s)) return s;
+          +    }
+          +    return empty;
+          +}
+          +}
+          diff --git a/src/radio_engine.cpp b/src/radio_engine.cpp
+          index a1f5d14..55b7b52 100644
+          --- a/src/radio_engine.cpp
+          +++ b/src/radio_engine.cpp
+          @@ -1220,6 +1220,7 @@ void RadioEngine::worker()
+               LevelConfig track_level;
+               bool lev_known = true;                // the playing song's gain is known (or it isn't leveled)
+               unsigned long long lev_poll = 0;
+          +    bool reported_first_spotify_request = false, reported_first_spotify_publish = false;
+               while (!quit_) {
+                   if (count() == 0) { Sleep(200); continue; }
+           
+          @@ -1247,6 +1248,10 @@ void RadioEngine::worker()
+                   const bool play = requested && playing_ && age_ms <= kAppHitchMs;
+                   // The streaming apps are shared: one engine steers them (see engine_set_media_owner, PR #128).
+                   const bool media_owner = g_media_owner.load() == feed_;
+          +        if (media_owner && media == 1 && play && !reported_first_spotify_request) {
+          +            reported_first_spotify_request = true;
+          +            if (log_) log_("media: engine accepted Spotify playback request (TequilaMedia V3)");
+          +        }
+                   if (spot && !media_owner) { Sleep(50); continue; }   // another station's engine has the apps now
+                   if (media_owner) {
+                       if (!play || media != spot_media || st != order_station) {
+          @@ -1407,6 +1412,10 @@ void RadioEngine::worker()
+                       const bool audible = SpotifyPower::allow_play(follow, play, can_probe, capture_watch.failed());
+                       spotify_set_playback(audible, quiet || native_lease || (follow && audible)
+                           ? kSpotifyQuietVolume : (follow ? 0.f : base * envelope));
+          +            if (media == 1 && audible && !reported_first_spotify_publish) {
+          +                reported_first_spotify_publish = true;
+          +                if (log_) log_("media: TequilaMedia V3 engine published Spotify play (game feed %d, quiet %d)", int(game_source), int(quiet));
+          +            }
+                       const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : media == 4 ? "Media app" : "Spotify";
+                       if (sp.target != media) {
+                           // The controller hasn't switched over yet: don't show the last app's song.
+          diff --git a/src/spotify.cpp b/src/spotify.cpp
+          index a9582ec..49399ef 100644
+          --- a/src/spotify.cpp
+          +++ b/src/spotify.cpp
+          @@ -8,6 +8,8 @@
+           #include "spotify_capture.hpp"
+           #include "spotify_playback.hpp"
+           #include "linux_bridge.hpp"
+          +#include "tequila_media_policy.hpp"
+          +#include "media_session_policy.hpp"
+           
+           #include <windows.h>
+           #include <audiopolicy.h>
+          @@ -319,7 +321,10 @@ int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names
+           bool has_album(GlobalSystemMediaTransportControlsSession const& s)
+           {
+               try {
+          -        const auto p = s.TryGetMediaPropertiesAsync().get();
+          +        auto op = s.TryGetMediaPropertiesAsync();
+          +        if (op.wait_for(std::chrono::milliseconds(400)) != winrt::Windows::Foundation::AsyncStatus::Completed)
+          +            return false;
+          +        const auto p = op.GetResults();
+                   return p && !p.AlbumTitle().empty();
+               } catch (...) {
+                   return false;
+          @@ -350,7 +355,7 @@ std::shared_ptr<const std::vector<uint8_t>> read_thumbnail(GlobalSystemMediaTran
+           // Picks the player session for the target: its app first (unless player=browser), then a browser.
+           GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControlsSessionManager const& mgr, int target, std::string_view player)
+           {
+          -    GlobalSystemMediaTransportControlsSession app{nullptr}, browser{nullptr}, any_browser{nullptr};
+          +    GlobalSystemMediaTransportControlsSession app{nullptr};
+               if (target == 4) {
+                   // Any media app: the one playing; then the one Windows shows as current; then any.
+                   GlobalSystemMediaTransportControlsSession first{nullptr};
+          @@ -364,17 +369,13 @@ GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControl
+                   return first;
+               }
+               if (target < 1 || target > 3) return app;
+          -    for (auto const& s : mgr.GetSessions()) {
+          -        const std::wstring id{s.SourceAppUserModelId()};
+          -        if (!app && is_app(target, id)) app = s;
+          -        else if (is_browser(id)) {
+          -            if (!any_browser) any_browser = s;
+          -            if (!browser && has_album(s)) browser = s;
+          -        }
+          -    }
+          -    if (player == "app") return app;
+          -    if (player == "browser") return any_browser;
+          -    return app ? app : browser;
+          +    // Get the snapshot once. Never block a Spotify desktop request on an
+          +    // unrelated browser's async media properties, including Auto with the app open.
+          +    const auto sessions = mgr.GetSessions();
+          +    return choose_media_session<GlobalSystemMediaTransportControlsSession>(sessions, player,
+          +        [&](const auto& s) { return is_app(target, std::wstring{s.SourceAppUserModelId()}); },
+          +        [&](const auto& s) { return is_browser(std::wstring{s.SourceAppUserModelId()}); },
+          +        [&](const auto& s) { return has_album(s); }, GlobalSystemMediaTransportControlsSession{nullptr});
+           }
+           
+           void launch_app(int target)
+          @@ -499,17 +500,32 @@ void repair_left_turned_down()
+           void run()
+           {
+               if (under_wine()) { run_linux_bridge(); return; }
+          +    // TequilaMedia V3: the runner can interfere with in-process Windows media
+          +    // initialization. Reuse the upstream isolated controller before any COM/WinRT
+          +    // initialization or mixer access in Tequila. Never recurse in the helper.
+          +    wchar_t image[4096] = {};
+          +    const DWORD image_size = GetModuleFileNameW(nullptr, image, 4096);
+          +    if (image_size && image_size < 4096 && tequila_media_helper({image, image_size}, g_in_helper)) {
+          +        L("media: TequilaMedia V3 starting isolated Windows media controller");
+          +        if (!start_helper()) L("media: TequilaMedia V3 failed to launch controller");
+          +        return;
+          +    }
+          +    L("media: controller starting (%s)", g_in_helper ? "helper" : "in-process");
+               apple_music_init(g_log);
+               GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
+               try {
+          +        L("media: initializing WinRT");
+                   winrt::init_apartment(winrt::apartment_type::multi_threaded);
+          +        L("media: requesting Windows media sessions");
+                   mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+          +        L("media: Windows media session manager %s", mgr ? "ready" : "null");
+               } catch (winrt::hresult_error const& e) {
+                   L("spotify: Windows media controls unavailable in this process (0x%08X)", (unsigned)e.code().value);
+               } catch (...) {
+                   L("spotify: Windows media controls unavailable in this process");
+               }
+               repair_left_turned_down();
+          +    L("media: initial mixer restoration complete");
+               if (!mgr && g_in_helper) {
+                   // Error 0x80070422 = a Windows service this needs is disabled: list the disabled services.
+                   if (SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE)) {
+          @@ -588,6 +604,7 @@ void run()
+                       } catch (...) {}
+                   }
+               };
+          +    bool noted_transport = false, noted_scan = false, noted_play = false, noted_metadata_timeout = false;
+               double seek_pos = 0;                 // Apple Music: where the last scrub sent it
+               ULONGLONG seek_tick = 0, seek_hold_until = 0;
+           
+          @@ -600,6 +617,10 @@ void run()
+                   const int target = SpotifySelection::target(activation);
+                   const auto player = SpotifySelection::player(activation);
+                   const bool launch = SpotifySelection::launch(activation);
+          +        if (target == 1 && request.playing && !noted_transport) {
+          +            noted_transport = true;
+          +            L("media: TequilaMedia V3 controller received Spotify play (mode %.*s)", int(player.size()), player.data());
+          +        }
+                   // Leaving a player (other source, other app, or none): pause it and give it its volume back.
+                   if (activation != cur_activation) {
+                       cur_activation = activation;
+          @@ -665,7 +686,13 @@ void run()
+                       }
+                   }
+                   GlobalSystemMediaTransportControlsSession s{nullptr};
+          +        const bool trace_scan = target == 1 && request.playing && !noted_scan;
+          +        if (trace_scan) L("media: TequilaMedia V3 scanning Windows sessions");
+                   try { s = request.playing ? pick(mgr, target, player) : cur; } catch (...) {}
+          +        if (trace_scan) {
+          +            noted_scan = true;
+          +            L("media: TequilaMedia V3 session scan finished (%s)", s ? "match" : "no match");
+          +        }
+           
+                   if (!s) {
+                       if (cur) {
+          @@ -719,6 +746,14 @@ void run()
+                   const std::wstring media_exe = target == 4 ? other_exe(aumid) : std::wstring();
+                   const auto names = target == 4 ? (media_exe.empty() ? std::vector<std::wstring>{} : std::vector<std::wstring>{media_exe})
+                                                  : mixer_names(aumid);
+          +        // Publish identification independently of artwork / song metadata. The
+          +        // game capture worker can connect even if a metadata provider is slow.
+          +        if (target == 1 && activation == g_selection.current()) {
+          +            std::lock_guard<std::mutex> lk(g_mu);
+          +            g_state.target = target;
+          +            g_state.found = true;
+          +            g_state.desktop_app = is_spotify_app(aumid);
+          +        }
+           
+                   try {
+                       // Repeat: back to the start of the song (the Apple Music app moves by its own slider).
+          @@ -815,7 +850,16 @@ void run()
+                               // Just became the source. At game start (not heard yet) whatever plays is left alone.
+                               last_play = want;
+                               you_paused = false;
+          -                    if (want && !is_playing) s.TryPlayAsync().get();
+          +                    if (want && !is_playing) {
+          +                        if (target == 1) {
+          +                            if (!noted_play) L("media: TequilaMedia V3 sending Spotify Play");
+          +                            auto op = s.TryPlayAsync();
+          +                            const bool ok = op.wait_for(std::chrono::milliseconds(1500)) == winrt::Windows::Foundation::AsyncStatus::Completed
+          +                                && op.GetResults();
+          +                            if (!noted_play) L("media: TequilaMedia V3 Spotify Play %s", ok ? "accepted" : "failed or timed out");
+          +                            noted_play = true;
+          +                        } else s.TryPlayAsync().get();
+          +                    }
+                           } else if (want != last_play) {
+                               last_play = want;
+                               if (!want) {
+          @@ -884,7 +928,18 @@ void run()
+                       double restart_len = 0;
+                       if (GetTickCount64() >= next_poll) {
+                           next_poll = GetTickCount64() + 200;
+          -                const auto props = s.TryGetMediaPropertiesAsync().get();
+          +                // An unresponsive media provider must not freeze transport or
+          +                // delay the first capture indefinitely while waiting for a title.
+          +                auto prop_op = s.TryGetMediaPropertiesAsync();
+          +                if (prop_op.wait_for(std::chrono::milliseconds(500)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+          +                    if (!noted_metadata_timeout) {
+          +                        noted_metadata_timeout = true;
+          +                        L("media: song metadata timed out; continuing transport");
+          +                    }
+          +                    next_poll = GetTickCount64() + 1000;
+          +                    continue;
+          +                }
+          +                const auto props = prop_op.GetResults();
+                           const auto tl = s.GetTimelineProperties();
+                           const auto pb = s.GetPlaybackInfo();
+                           if (!props || !tl || !pb) continue;   // session going away: poll again in 200 ms
+          @@ -896,7 +951,8 @@ void run()
+                           const int status = (int)pb.PlaybackStatus();
+                           const bool song_changed = title + L"\n" + artist != last_key;
+                           std::shared_ptr<const std::vector<uint8_t>> art;
+          -                if (song_changed) art = read_thumbnail(props);
+          +                // Artwork is not serialized by the existing shared-memory helper.
+          +                if (song_changed && !g_in_helper) art = read_thumbnail(props);
+                           if (song_changed || status != last_status) {
+                               if (song_changed) ++song_id;
+                               last_key = title + L"\n" + artist;
+          @@ -952,7 +1008,7 @@ void run()
+           // ---- helper process (rundll32 "<this .asi>",SpotifyHelper <game pid>) ----------------------
+           // Shared memory: the game writes the wishes and commands, the helper writes the player state.
+           struct Shared {
+          -    volatile LONG activation, seek_ms, shutdown;
+          +    volatile LONG activation, seek_ms, shutdown, received_play;
+               alignas(8) volatile LONG64 playback;
+               volatile LONG cmd_w, cmd_r;
+               LONG cmds[16];
+          @@ -991,13 +1047,21 @@ bool map_shared(DWORD pid, bool create)
+           
+           bool start_helper()
+           {
+          -    if (!map_shared(GetCurrentProcessId(), true)) return false;
+          +    if (!map_shared(GetCurrentProcessId(), true)) {
+          +        L("media: could not open controller shared memory (%lu)", GetLastError());
+          +        return false;
+          +    }
+               HMODULE self = nullptr;
+               GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                  reinterpret_cast<LPCWSTR>(&start_helper), &self);
+               wchar_t path[MAX_PATH * 2] = {}, sys[MAX_PATH] = {};
+          -    GetModuleFileNameW(self, path, MAX_PATH * 2);
+          -    GetSystemDirectoryW(sys, MAX_PATH);
+          +    const DWORD path_size = self ? GetModuleFileNameW(self, path, MAX_PATH * 2) : 0;
+          +    const UINT sys_size = GetSystemDirectoryW(sys, MAX_PATH);
+          +    if (!path_size || path_size >= MAX_PATH * 2 || !sys_size || sys_size >= MAX_PATH) {
+          +        L("media: cannot resolve controller DLL or Windows system directory");
+          +        unmap_shared();
+          +        return false;
+          +    }
+               std::wstring cmd = L"\"" + std::wstring(sys) + L"\\rundll32.exe\" \"" + path + L"\",SpotifyHelper " +
+                                  std::to_wstring(GetCurrentProcessId());
+               STARTUPINFOW si{sizeof si};
+          @@ -1012,13 +1076,32 @@ bool start_helper()
+                   return false;
+               }
+               CloseHandle(pi.hThread);
+          -    L("media: controlling Spotify / Apple Music through a helper process");
+          +    L("media: controlling Spotify / Apple Music through a helper process (PID %lu)", pi.dwProcessId);
+               LONG log_r = 0;
+          +    bool heartbeat_seen = false, heartbeat_warned = false, sent_play = false, noted_received_play = false;
+          +    const ULONGLONG helper_started = GetTickCount64();
+               // The controller thread owns the mapping and the process, including teardown. No engine
+               // or game thread can dereference a partially initialized or already unmapped bridge.
+               while (!g_quit && WaitForSingleObject(pi.hProcess, 30) == WAIT_TIMEOUT) {
+          -        InterlockedExchange64(&g_shm->playback, g_playback.load().packed());
+          -        InterlockedExchange(&g_shm->activation, static_cast<LONG>(g_selection.current()));
+          +        if (!heartbeat_seen && g_shm->helper_ms) {
+          +            heartbeat_seen = true;
+          +            L("media: helper shared-memory heartbeat received");
+          +        } else if (!heartbeat_seen && !heartbeat_warned && GetTickCount64() - helper_started >= 8000) {
+          +            heartbeat_warned = true;
+          +            L("media: helper has not responded after eight seconds");
+          +        }
+          +        const auto request = g_playback.load();
+          +        const auto selection = g_selection.current();
+          +        InterlockedExchange64(&g_shm->playback, request.packed());
+          +        InterlockedExchange(&g_shm->activation, static_cast<LONG>(selection));
+          +        if (!sent_play && request.playing && SpotifySelection::target(selection) == 1) {
+          +            sent_play = true;
+          +            L("media: TequilaMedia V3 parent sent Spotify play to helper");
+          +        }
+          +        if (!noted_received_play && InterlockedCompareExchange(&g_shm->received_play,0,0)) {
+          +            noted_received_play = true;
+          +            L("media: TequilaMedia V3 helper confirmed receipt of Spotify play");
+          +        }
+                   if (int ms = g_seek_ms.exchange(0)) InterlockedExchangeAdd(&g_shm->seek_ms, ms);
+                   {
+                       std::lock_guard<std::mutex> lk(g_mu);
+          @@ -1051,6 +1134,13 @@ bool start_helper()
+                       L("%s", line);
+                   }
+               }
+          +    if (!g_quit) {
+          +        DWORD code = 0;
+          +        GetExitCodeProcess(pi.hProcess, &code);
+          +        L("media: helper stopped unexpectedly (exit code %lu)", code);
+          +    } else {
+          +        L("media: helper shutdown requested by controller");
+          +    }
+               InterlockedExchange(&g_shm->shutdown, 1); // helper pauses, restores the mixer, then exits
+               WaitForSingleObject(pi.hProcess, INFINITE);
+               CloseHandle(pi.hProcess);
+          @@ -1168,6 +1258,7 @@ void spotify_start(LogFn log, const SpotifyConfig& cfg)
+               g_stopping = false;
+               // Serialize potentially slow OS startup/teardown away from the tick, including rapid
+               // off/on edits. Apple can retain its controller while only Spotify capture stops.
+          +    L("media: controller service starting (TequilaMedia V3)");
+               g_service = std::thread([] {
+                   std::thread controller;
+                   bool capture = false;
+          @@ -1190,7 +1281,11 @@ void spotify_start(LogFn log, const SpotifyConfig& cfg)
+                           if (cap) spotcap_start(g_log); else spotcap_stop();
+                           capture=cap;
+                       }
+          -            if (media && !controller.joinable()) { g_quit=false; controller=std::thread(run); }
+          +            if (media && !controller.joinable()) {
+          +                L("media: controller service opening Windows/bridge controller");
+          +                g_quit=false;
+          +                controller=std::thread(run);
+          +            }
+                       if (stopping) return;
+                   }
+               });
+          @@ -1239,10 +1334,19 @@ extern "C" __declspec(dllexport) void CALLBACK SpotifyHelperW(HWND, HINSTANCE, L
+               g_quit = false;
+               std::thread worker(run);
+               LONG cmd_r = 0;
+          +    bool received_play = false;
+               while (!InterlockedCompareExchange(&g_shm->shutdown,0,0) && WaitForSingleObject(game, 30) == WAIT_TIMEOUT) {
+                   g_shm->helper_ms = GetTickCount64();
+          -        g_selection.receive(static_cast<uint32_t>(InterlockedCompareExchange(&g_shm->activation,0,0)));
+          -        g_playback.store(SpotifyPlayback::unpack(InterlockedCompareExchange64(&g_shm->playback,0,0)));
+          +        const auto selection = static_cast<uint32_t>(InterlockedCompareExchange(&g_shm->activation,0,0));
+          +        const auto request = SpotifyPlayback::unpack(InterlockedCompareExchange64(&g_shm->playback,0,0));
+          +        g_selection.receive(selection);
+          +        g_playback.store(request);
+          +        // The controller is the sole writer of the helper's log ring. The
+          +        // parent/child bridge's receive state is reported through shared memory below.
+          +        if (!received_play && request.playing && SpotifySelection::target(selection) == 1) {
+          +            received_play = true;
+          +            InterlockedExchange(&g_shm->received_play, 1);
+          +        }
+                   if (const LONG ms = InterlockedExchange(&g_shm->seek_ms, 0)) g_seek_ms += ms;
+                   while (cmd_r < g_shm->cmd_w) {
+                       const LONG c = g_shm->cmds[cmd_r % 16];
+          diff --git a/src/spotify_capture.cpp b/src/spotify_capture.cpp
+          index 67b3703..7780501 100644
+          --- a/src/spotify_capture.cpp
+          +++ b/src/spotify_capture.cpp
+          @@ -8,6 +8,7 @@
+           
+           #include "game_audio.hpp"
+           #include "linux_bridge.hpp"
+          +#include "tequila_media_policy.hpp"
+           
+           #include <windows.h>
+           #include <mmdeviceapi.h>
+          @@ -341,15 +342,27 @@ void run()
+               HWND game = nullptr;
+               ULONGLONG window_at = 0;
+               bool closing = false;
+          +    wchar_t image[4096] = {};
+          +    const DWORD image_size = GetModuleFileNameW(nullptr, image, 4096);
+          +    const bool monitor_window = !image_size || image_size >= 4096 ||
+          +        media_window_close_monitor({image, image_size});
+          +    // Tequila can replace its visible startup window with the real game window.
+          +    // Treating that HWND's loss as permanent shutdown stops BOTH the media
+          +    // controller and capture before gameplay starts. The isolated helper already
+          +    // monitors the lifetime of the game process; explicit plugin shutdown still
+          +    // calls spotcap_stop and spotify_stop, restoring the mixer's leases.
+          +    if (!monitor_window && g_log)
+          +        g_log("media: TequilaMedia V3 capture ignores temporary window loss (helper monitors game process lifetime)");
+               while (g_run.load()) {
+          -        // The game is closing (its window is gone): give the app its volume back now. The game doesn't
+          -        // always run the plugin's shutdown on the way out.
+          -        if (GetTickCount64() >= window_at) {
+          +        // Other runners retain upstream early mixer restoration when their
+          +        // window actually closes. Do not apply this heuristic to Tequila.
+          +        if (monitor_window && GetTickCount64() >= window_at) {
+                       window_at = GetTickCount64() + 250;
+                       if (!game) EnumWindows(find_window, reinterpret_cast<LPARAM>(&game));
+                       else if (!IsWindow(game) && !closing) {
+                           closing = true;
+                           g_on = false;
+          +                if (g_log) g_log("media: capture's tracked game window closed; requesting controller shutdown");
+                           spotify_window_closed();
+                       }
+                   }
+          diff --git a/src/tequila_media_policy.hpp b/src/tequila_media_policy.hpp
+          new file mode 100644
+          index 0000000..e9b2720
+          --- /dev/null
+          +++ b/src/tequila_media_policy.hpp
+          @@ -0,0 +1,26 @@
+          +// TequilaMedia V3 compatibility patch. Original upstream license: GPL-3.0.
+          +#pragma once
+          +#include <string_view>
+          +
+          +namespace fm {
+          +inline constexpr bool tequila_media_helper(std::wstring_view image, bool in_helper) noexcept
+          +{
+          +    if (in_helper) return false;
+          +    const auto slash = image.find_last_of(L"\\/");
+          +    const auto name = slash == std::wstring_view::npos ? image : image.substr(slash + 1);
+          +    constexpr std::wstring_view tequila = L"tequila.exe";
+          +    if (name.size() != tequila.size()) return false;
+          +    for (std::size_t i = 0; i < name.size(); ++i) {
+          +        const wchar_t c = name[i];
+          +        if ((c >= L'A' && c <= L'Z' ? c + (L'a' - L'A') : c) != tequila[i]) return false;
+          +    }
+          +    return true;
+          +}
+          +
+          +// The external controller already monitors Tequila's process handle. Individual
+          +// top-level windows can disappear during startup or display-mode changes.
+          +inline constexpr bool media_window_close_monitor(std::wstring_view image) noexcept
+          +{
+          +    return !tequila_media_helper(image, false);
+          +}
+          +}
+          diff --git a/tests/media_session_policy_test.cpp b/tests/media_session_policy_test.cpp
+          new file mode 100644
+          index 0000000..cb7de8c
+          --- /dev/null
+          +++ b/tests/media_session_policy_test.cpp
+          @@ -0,0 +1,22 @@
+          +#include "../src/media_session_policy.hpp"
+          +#include <cassert>
+          +#include <cstdio>
+          +#include <vector>
+          +int main() {
+          +    int album_calls = 0, browser_calls = 0;
+          +    const auto select = [&](const std::vector<int>& sessions, const char* player) {
+          +        return fm::choose_media_session<int>(sessions, player,
+          +             [](int s) { return s == 3; },
+          +             [&](int s) { ++browser_calls; return s == 1 || s == 2; },
+          +             [&](int s) { ++album_calls; return s == 2; });
+          +    };
+          +    // Even with a browser listed first, avoid querying it in desktop mode.
+          +    if(select({1,2,3},"app") != 3 || album_calls || browser_calls) return 1;
+          +    if(select({1,2},"app") != 0 || album_calls || browser_calls) return 2;
+          +    if(select({1,2,3},"auto") != 3 || album_calls || browser_calls) return 3;
+          +    if(select({3,1,2},"browser") != 1 || album_calls) return 4;
+          +    if(select({1,2},"auto") != 2 || album_calls != 2) return 5;
+          +    if(select({1},"auto") != 0 || album_calls != 3) return 6;
+          +    if(select({},"auto") != 0) return 7;
+          +    std::puts("Media selection: 7 policy checks passed");
+          +}
+          diff --git a/tests/tequila-compat-build/CMakeLists.txt b/tests/tequila-compat-build/CMakeLists.txt
+          new file mode 100644
+          index 0000000..1a3906e
+          --- /dev/null
+          +++ b/tests/tequila-compat-build/CMakeLists.txt
+          @@ -0,0 +1,9 @@
+          +cmake_minimum_required(VERSION 3.20)
+          +project(TequilaMediaHostPolicy LANGUAGES CXX)
+          +add_executable(tequila_media_policy_test ../tequila_media_policy_test.cpp)
+          +target_compile_features(tequila_media_policy_test PRIVATE cxx_std_20)
+          +enable_testing()
+          +add_test(NAME tequila_media_policy_test COMMAND tequila_media_policy_test)
+          +add_executable(media_session_policy_test ../media_session_policy_test.cpp)
+          +target_compile_features(media_session_policy_test PRIVATE cxx_std_20)
+          +add_test(NAME media_session_policy_test COMMAND media_session_policy_test)
+          diff --git a/tests/tequila_media_policy_test.cpp b/tests/tequila_media_policy_test.cpp
+          new file mode 100644
+          index 0000000..9e863ab
+          --- /dev/null
+          +++ b/tests/tequila_media_policy_test.cpp
+          @@ -0,0 +1,24 @@
+          +#include "../src/tequila_media_policy.hpp"
+          +#include <cstdio>
+          +
+          +static_assert(fm::tequila_media_helper(LR"(C:\Users\Player\AppData\Local\tequila-n\native\tequila.exe)", false));
+          +static_assert(fm::tequila_media_helper(L"TEQUILA.EXE", false));
+          +static_assert(fm::tequila_media_helper(L"C:/tequila/native/TeQuIlA.ExE", false));
+          +static_assert(!fm::tequila_media_helper(L"tequila.exe", true));
+          +static_assert(!fm::tequila_media_helper(L"C:/tequila/native/americas.exe", false));
+          +static_assert(!fm::tequila_media_helper(L"C:/tequila/native/rundll32.exe", false));
+          +static_assert(!fm::tequila_media_helper(L"not-tequila.exe", false));
+          +static_assert(!fm::tequila_media_helper(L"", false));
+          +
+          +// The early window-loss shutdown must be skipped ONLY on Tequila; all
+          +// ordinary hosts retain their prior mixer restoration behavior.
+          +static_assert(!fm::media_window_close_monitor(LR"(C:\Users\Player\AppData\Local\tequila-n\native\tequila.exe)"));
+          +static_assert(!fm::media_window_close_monitor(L"TEQUILA.EXE"));
+          +static_assert(!fm::media_window_close_monitor(L"C:/tequila/native/tequila.exe"));
+          +static_assert(fm::media_window_close_monitor(L"C:/tequila/native/americas.exe"));
+          +static_assert(fm::media_window_close_monitor(L"C:/other/rundll32.exe"));
+          +static_assert(fm::media_window_close_monitor(L""));
+          +
+          +int main() {
+          +    std::puts("TequilaMedia host and window lifetime selection: 14 checks passed");
+          +}
+          PATCH_EOF
+          git apply --check --ignore-whitespace TequilaMedia.patch
+          git apply --ignore-whitespace TequilaMedia.patch
+      - name: Run Tequila host detection tests
+        shell: pwsh
+        run: |
+          cmake -S tests/tequila-compat-build -B build/tequila-policy -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/tequila-policy --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build/tequila-policy -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install VISE SDK (build only)
+        shell: pwsh
+        run: |
+          cmake -S "$env:GITHUB_WORKSPACE/vise-sdk-src" -B build/sdk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --install build/sdk --prefix "$env:GITHUB_WORKSPACE/sdk-install"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Configure
+        run: >
+          cmake -S . -B build/mod -A x64
+          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/sdk-install"
+          -DVISE_ROOT="${{ github.workspace }}/vise-sdk-src"
+          -DGTA6CR_DEV_BUILD=OFF
+      - name: Build
+        run: cmake --build build/mod --config Release --parallel 4
+      - name: Radio regression tests
+        shell: pwsh
+        run: |
+          cmake --build build/mod --config Release --target gta6cr_vise_abi gta6cr_vise_compat gta6cr_playback_tests --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_vise_abi.exe (Resolve-Path build/mod/modules/Release/gta6-custom-radio.asi).Path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_vise_compat.exe package/plugins/gta6-custom-radio
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_playback_tests.exe "$env:RUNNER_TEMP/playback-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package the single replacement plugin and corresponding source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force output | Out-Null
+          Copy-Item build/mod/modules/Release/gta6-custom-radio.asi output/
+          Copy-Item LICENSE output/LICENSE.txt
+          Copy-Item third_party/radio-native/LICENSE output/LICENSE-NativeUI.txt
+          Copy-Item third_party/minhook/LICENSE.txt output/LICENSE-MinHook.txt
+          Copy-Item TequilaMedia.patch output/
+          @"
+          Custom Radio 2.1.0 - TequilaMedia V3 (unofficial compatibility candidate)
+          Upstream: https://github.com/kunaiss/GTA-6-Custom-Radio-Station/tree/8bc87c065b8b2353b52517d332cf626a6b3f5fb2
+          VISE SDK: https://github.com/letilav0/VISE/tree/bfa75e3b29f73e7f7b43ed05271ce52b6970d03d
+          Apply TequilaMedia.patch to the pinned upstream source; build with the included workflow.
+          No runner or VISE runtime update is included.
+          "@ | Set-Content output/SOURCE.txt
+          Get-FileHash output/gta6-custom-radio.asi -Algorithm SHA256 | Format-List | Out-String | Set-Content output/SHA256.txt
+      - name: Archive corresponding modified source
+        shell: bash
+        run: |
+          git add src/radio_engine.cpp src/spotify.cpp src/spotify_capture.cpp src/tequila_media_policy.hpp src/media_session_policy.hpp tests/tequila_media_policy_test.cpp tests/media_session_policy_test.cpp tests/tequila-compat-build/CMakeLists.txt
+          git -c user.name=Build -c user.email=build@users.noreply.github.com commit -m "TequilaMedia V3 compatibility candidate"
+          git archive --format=zip --output=output/CustomRadio-TequilaMedia-source.zip HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CustomRadio-TequilaMedia-v3
+          path: custom-radio/output/
+          if-no-files-found: error
+
