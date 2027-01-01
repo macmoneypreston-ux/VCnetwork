@@ -1628,7 +1628,7 @@ jobs:
                    // jmp rel8; nop...
           PATCH_EOF
           git apply --check --ignore-whitespace TequilaCompatibility.patch
-          git apply --index --ignore-whitespace TequilaCompatibility.patch
+          git apply --ignore-whitespace TequilaCompatibility.patch
       - name: Install Windows GNU toolchain
         uses: msys2/setup-msys2@v2
         with:
