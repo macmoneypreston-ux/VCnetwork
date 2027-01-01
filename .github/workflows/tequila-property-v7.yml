@@ -1700,8 +1700,8 @@ jobs:
            fn wants_close(at: usize, act: u32) -> bool {
                act & BACK != 0 || (at == CLOSE && act & CONFIRM != 0)
           PATCH_EOF
-          git apply --check TequilaPropertyV7.patch
-          git apply TequilaPropertyV7.patch
+          git apply --check --ignore-whitespace TequilaPropertyV7.patch
+          git apply --ignore-whitespace TequilaPropertyV7.patch
       - name: Install Windows GNU toolchain
         uses: msys2/setup-msys2@v2
         with:
